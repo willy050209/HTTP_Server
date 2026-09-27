@@ -1,6 +1,6 @@
 # 跨平台系統架構與高併發設計 (Cross-Platform Architecture & Concurrency Design)
 
-`httplib23` 採用現代 C++23 語法標準與 **零外部相依 (Zero Dependencies)** 原則，針對 Windows、Linux 與 macOS 平台提供基於 OS 內核最高效能的多路復用 (I/O Multiplexing) 架構。
+`httplib23` 採用現代 C++ 標準語法與 **零外部相依 (Zero Dependencies)** 原則，支援跨 **C++23、C++20、C++17、C++14 與 C++11** 全面向下相容。底層針對 Windows、Linux 與 macOS 平台提供基於 OS 內核最高效能的多路復用 (I/O Multiplexing) 架構。
 
 ---
 
@@ -9,102 +9,158 @@
 ```mermaid
 flowchart TD
     subgraph Client Layer
-        C1[HTTP Client Thread 1]
-        C2[HTTP Client Thread 2]
-        CN[HTTP Client Thread N]
+        C1[HTTP Client 1]
+        C2[HTTP Client 2]
+        CN[HTTP Client N]
     end
 
-    subgraph OS Kernel Multiplexer Engine
-        IOCP[Windows IOCP Engine]
-        EPOLL[Linux epoll Edge-Triggered]
-        KQUEUE[macOS kqueue Event Multiplexer]
+    subgraph OS Kernel Multiplexer Engines
+        IOCP["Windows IOCP (WSARecv / WSASend + WSABUF[2])"]
+        EPOLL["Linux epoll (Level-Triggered EPOLLIN)"]
+        IO_URING["Linux io_uring (Zero-Dependency Direct Syscall)"]
+        KQUEUE["macOS kqueue (EVFILT_READ + writev)"]
+    end
+
+    subgraph Compatibility Layer - httplib23::compat
+        CompatTypes["compat::string_view / compat::span / compat::expected / compat::optional"]
+        CompatTools["compat::source_location / compat::from_chars / compat::format / compat::println"]
+        Standards["C++23 Native / C++20 Polyfill / C++17 Polyfill / C++14-11 Polyfill"]
     end
 
     subgraph httplib23 Engine
-        NetworkCtx[NetworkContext RAII Manager]
-        Listener[TCP Non-blocking Listener Thread]
-        Multiplexer[IOMultiplexer Abstraction Layer]
-        WorkerPool[ThreadPool Engine - Bounded Queue]
-        SessionMgr[ConnectionSession Assembly Engine]
-        Router[Radix/Path Router Engine]
-        DocGen[OpenAPI / Swagger / Scalar Generator]
+        NetworkCtx["NetworkContext RAII (WSAStartup / SIGPIPE Ignore)"]
+        Listener["TCP Non-blocking Listener"]
+        SessionMgr["ConnectionSession (rx_buffer, last_active atomic, Keep-Alive, Slowloris Watchdog)"]
+        ThreadPoolEngine["ThreadPool Engine (Bounded Queue 10,000 tasks)"]
+        RadixRouter["Radix / Path Router Engine (Path Param {id} / :id)"]
+        DocGenerator["OpenAPI 3.0.3 Spec + Swagger UI + Scalar UI"]
     end
 
     subgraph Logging Subsystem
-        Producer[Worker Log Producers]
-        Queue[Log Queue - Mutex & CV]
-        Consumer[Background Logging Thread]
-        Sink[Console / Custom Sink Callback]
+        LogProducers["Worker Threads (Producer)"]
+        LogQueue["Thread-Safe Queue (std::mutex + condition_variable)"]
+        LogConsumer["Background Consumer Thread"]
+        LogSinks["Default Console / Custom User Sink Callback"]
     end
 
     C1 & C2 & CN -->|TCP Connection| Listener
-    Listener -->|Register Non-blocking Socket| Multiplexer
-    Multiplexer --> IOCP & EPOLL & KQUEUE
-    IOCP & EPOLL & KQUEUE -->|Dispatched Events| WorkerPool
-    WorkerPool --> SessionMgr
-    SessionMgr --> Router
-    Router --> DocGen
-    
-    WorkerPool -->|Non-blocking Log Push| Producer
-    Producer --> Queue
-    Queue --> Consumer
-    Consumer --> Sink
+    Listener -->|Register Sockets| IOCP & EPOLL & IO_URING & KQUEUE
+    IOCP & EPOLL & IO_URING & KQUEUE -->|Dispatched Events| ThreadPoolEngine
+    ThreadPoolEngine --> SessionMgr
+    SessionMgr --> RadixRouter
+    RadixRouter --> DocGenerator
+
+    ThreadPoolEngine -->|Zero-Overhead Check & Push| LogProducers
+    LogProducers --> LogQueue
+    LogQueue --> LogConsumer
+    LogConsumer --> LogSinks
 ```
 
 ---
 
 ## 2. 跨平台多路復用抽象層 (Platform Abstraction & IOMultiplexer)
 
-`httplib23` 透過條件編譯與介面抽象化達成跨平台相容：
+`httplib23` 透過條件編譯與介面抽象化達成跨平台相容，底層不引入任何第三方網路函式庫：
 
 ### 2.1 平台 Socket 抽象層 (Platform Abstraction Layer)
-- 統一型態別名 `socket_t` (`SOCKET` on Windows, `int` on POSIX)。
-- 統一無效通訊埠標誌 `invalid_socket` (`INVALID_SOCKET` on Windows, `-1` on POSIX)。
-- 統一錯誤取得 `get_last_socket_error()` (`WSAGetLastError()` on Windows, `errno` on POSIX)。
-- 統一非阻塞模式設定 `set_nonblocking(socket_t s)` (`ioctlsocket(s, FIONBIO, &mode)` on Windows, `fcntl(s, F_SETFL, flags | O_NONBLOCK)` on POSIX)。
+- **統一型態別名**：`socket_t` (`SOCKET` on Windows, `int` on POSIX)。
+- **統一無效通訊埠**：`invalid_socket` (`INVALID_SOCKET` on Windows, `-1` on POSIX)。
+- **統一錯誤代碼取得**：`get_last_socket_error()` (`WSAGetLastError()` on Windows, `errno` on POSIX)。
+- **統一非阻塞模式設定**：`set_nonblocking(socket_t s)` (`ioctlsocket(s, FIONBIO, &mode)` on Windows, `fcntl(s, F_SETFL, flags | O_NONBLOCK)` on POSIX)。
+- **統一關閉函式**：`close_socket(socket_t s)` (`closesocket` on Windows, `close` on POSIX)。
 
 ### 2.2 平台多路復用引擎實作 (Platform Engines)
 - **🪟 Windows (IOCP)**:
-  - 呼叫 `CreateIoCompletionPort` 建立 completion port。
-  - 使用 `WSARecv` 與 `WSASend` 搭配 `OVERLAPPED` 進行非同步讀寫。
-- **🐧 Linux (epoll)**:
+  - 呼叫 `CreateIoCompletionPort` 建立 completion port，並綁定背景工作執行緒池。
+  - 搭配 `OVERLAPPED` 與 `WSARecv` / `WSASend` 進行完全非同步 I/O。
+  - 採用雙緩衝陣列 `WSABUF[2]` 實作集中散佈 (Scatter-Gather) 零拷貝傳輸。
+- **🐧 Linux (epoll - 預設引擎)**:
   - 封裝 `EpollMultiplexer`，呼叫 `epoll_create1(0)`。
-  - 使用 `EPOLLIN | EPOLLET` (Edge-Triggered 邊緣觸發模式) 與非阻塞 `recv` 讀取至 `EAGAIN`/`EWOULDBLOCK`。
+  - 使用 **Level-Triggered `EPOLLIN`** 模式，確保 100% 可靠讀取通知，防止因非同步事件順序導致的漏讀。
+- **🐧 Linux (io_uring - 現代高效能引擎)**:
+  - 封裝 `IoUringMultiplexer`，完全零外部庫（無需安裝 `liburing`）。
+  - 直接透過 Linux 原生系統呼叫 `__NR_io_uring_setup` 與 `__NR_io_uring_enter`，以 `mmap` 映射 Submission Queue (SQ) 與 Completion Queue (CQ) 環形緩衝區。
+  - 透過編譯旗標 `-DHTTPLIB23_USE_IO_URING=1` 啟用；若核心不支援或建立失敗，自動無縫回退（fallback）至 `EpollMultiplexer`。
 - **🍎 macOS (kqueue)**:
   - 封裝 `KqueueMultiplexer`，呼叫 `kqueue()`。
   - 註冊 `EVFILT_READ` Filter (`EV_ADD | EV_ENABLE`) 並搭配 `kevent()` 事件輪詢。
-
-### 2.3 集中散佈 I/O 零拷貝傳輸 (Scatter-Gather I/O)
-- 傳送 HTTP 回應標頭與 Body 時，無須建立額外大記憶體緩衝區串接：
-  - Windows 下採用 `WSASend` 傳送 2 個 `WSABUF` 陣列元素。
-  - POSIX (Linux/macOS) 下採用 `writev` 傳送 2 個 `struct iovec` 陣列元素，達到單一系統呼叫極限效能。
+  - POSIX 下回應採用 `writev` 傳遞 `struct iovec[2]` 零拷貝標頭與 Payload。
 
 ---
 
-## 3. TCP 封包黏包/拆包與 Pipelining 處理
+## 3. 跨 C++ 標準向下相容架構 (Multi-Standard Compatibility: C++11~C++23)
+
+為了讓舊版企業專案與最新 C++ 標準專案皆能無痛接入，`httplib23` 於 `namespace httplib23::compat` 中實作了零開銷抽象相容層：
+
+| C++ 標準 | 特性相容方案 |
+| :--- | :--- |
+| **C++23 (`/std:c++latest` / `-std=c++23`)** | 原生採用 `std::expected`、`std::print`、`std::string_view`、`std::span` 等最新特性。 |
+| **C++20 (`/std:c++20` / `-std=c++20`)** | 原生採用 `std::format`、`std::source_location`、Concepts，錯誤處理採用 `compat::expected`。 |
+| **C++17 (`/std:c++17` / `-std=c++17`)** | 原生採用 `std::string_view`、`std::optional`，日誌自動切換為編譯器內建 `__builtin_FILE()` / `__builtin_LINE()`。 |
+| **C++14 / C++11 (`/std:c++14` / `-std=c++11`)** | 啟用零拷貝 `compat::string_view`、`compat::optional`、`compat::from_chars` 及 stream 格式化器，維持 100% 相同高效能核心。 |
+
+所有標準下統一導出別名：
+```cpp
+using string_view = compat::string_view;
+template<typename T, typename E = std::string>
+using expected = compat::expected<T, E>;
+template<typename T>
+using optional = compat::optional<T>;
+using source_location = compat::source_location;
+```
+
+---
+
+## 4. TCP 封包黏包/拆包、Pipelining 與 RFC 7230 支援
 
 - **ConnectionSession 狀態機**:
-  - 每個 Socket 維護累積緩衝區 `rx_buffer` (Cumulative Buffer)。
-  - 解析標頭與 `Content-Length`，直到補滿完整 Request 後自 `rx_buffer` 提離並丟入 `ThreadPool` 處理。
+  - 每個 Socket 維護獨立累積緩衝區 `rx_buffer` (Cumulative Buffer)。
+  - 解析 HTTP 請求行、標頭與 `Content-Length`，直到補滿完整 Request 後自 `rx_buffer` 提離並丟入 `ThreadPool` 處理。
 - **HTTP Pipelining 迴圈**:
-  - 採用 `while` 迴圈檢查 `rx_buffer`，若單一 TCP 封包包含多筆請求（Pipelined Requests），可在一批次中連續解析並派發，解決傳統 HTTP 連線滯留問題。
+  - 採用 `while` 迴圈檢查 `rx_buffer`，若單一 TCP 封包包含多筆連續請求（Pipelined Requests），可在一批次中連續解析並派發，解決傳統 HTTP 連線滯留問題。
+- **RFC 7230 Chunked Transfer Encoding 支援**:
+  - 完整支援 Client 與 Server 端分塊傳輸編碼（Chunked Body）解析。
+- **Slowloris 慢速攻擊防禦 (Watchdog)**:
+  - 每個 Session 維護以 `std::atomic<int64_t>` 記錄的 `last_active_ms` 毫秒時間戳。
+  - 背景 Watchdog 執行緒每隔 2 秒巡檢所有連線，一旦連線閒置超過 15 秒 (`CONNECTION_TIMEOUT`) 即強制中斷連線。
 
 ---
 
-## 4. 非同步日誌引擎 (Asynchronous Logging Subsystem)
+## 5. 極限效能與記憶體模型分析 (Benchmark Insights)
+
+在標準硬體與 50 併發滿載環境下，`httplib23` 展現了原生 C++ 的極致效能：
+
+| 指標 | httplib23 (C++23 IOCP) | ASP.NET Core (.NET 10) | FastAPI (Python 3.12) |
+| :--- | :---: | :---: | :---: |
+| **Plaintext 吞吐量** | **111,448+ RPS** | 80,972 RPS | 2,741 RPS |
+| **JSON Serialization** | **105,658+ RPS** | 76,845 RPS | 2,882 RPS |
+| **p50 延遲 (中位數)** | **0.39 ms** | 0.48 ms | 16.62 ms |
+| **p99 延遲 (尾端延遲)** | **0.89 ms** | 3.66 ms | 27.53 ms |
+| **滿載記憶體 (RSS)** | **10.5 MB** | 80.8 MB (7.7x) | 63.7 MB (6.1x) |
+
+### 關鍵效能優勢
+1. **零 GC 停頓 (Zero GC Pauses)**：全生命週期採用 RAII 棧分配與固定 8KB 連線緩衝區，p99 尾端延遲穩定在 1ms 以內。
+2. **Scatter-Gather I/O**：Windows 使用 `WSABUF[2]`，POSIX 使用 `writev`，Header 與 Body 免拼接一次送出。
+3. **Keep-Alive 高速路徑**：連線重用無須重複建立 TCP 三方交握與銷毀 Session。
+
+---
+
+## 6. 非同步日誌引擎 (Asynchronous Logging Subsystem)
 
 - **Producer-Consumer 雙核模型**:
-  - Worker 執行緒（Producer）僅需將格式化訊息推入 Queue 後立即傳回，由專屬背景執行緒（Consumer）進行批次 I/O 寫入。
-  - **極早期門檻過濾**: 提供 `DEBUG`, `INFO`, `WARN`, `ERROR`, `OFF`。當層級設為 `OFF` 或低於門檻時極早期 `return`，完全無字串格式化開銷。
-- **C++20 `std::source_location`**:
-  - 透過 `log_location_fmt` 結構在呼叫端編譯期自動捕獲檔名與行號，完全零巨集相依。
+  - Worker 執行緒（Producer）僅需將格式化訊息推入安全佇列後立即返回，由專屬背景執行緒（Consumer）進行批次 I/O 寫入。
+  - **極早期門檻過濾**: 提供 `DEBUG`, `INFO`, `WARN`, `ERROR`, `OFF`。當層級低於門檻或設為 `OFF` 時極早期 `return`，完全無字串格式化開銷。
+- **無巨集 `source_location`**:
+  - 透過 `log_location_fmt` 結構在呼叫端編譯期自動捕獲檔名與行號。
+- **自訂 Sink**:
+  - 支援 `set_sink` 註冊自訂 Callback Lambda，可將日誌非同步寫入檔案、syslog 或收集系統 (ELK/Loki)。
 
 ---
 
-## 5. CI/CD 與跨平台品質驗證
+## 7. CI/CD 與跨平台品質驗證
 
-- 透過 GitHub Actions [`ci.yml`](.github/workflows/ci.yml) 自動化構建矩陣：
-  - **Windows**: MSVC C++23 (最高警告 `/W4 /WX`)
-  - **Linux**: GCC 13+ / Clang 16+ (`-std=c++23 -O2 -pthread`)
-  - **macOS**: AppleClang (`-std=c++23 -O2`)
-- 測試覆蓋全套單元測試、非同步 Logger 測試、API 文件測試與 500 次併發壓力測試。
+透過 GitHub Actions [`.github/workflows/ci.yml`](file:///D:/program/C++/HTTP_Server/.github/workflows/ci.yml) 自動化構建矩陣：
+- **Windows**: MSVC 跨標準測試矩陣 (C++23, C++20, C++17, C++14/11，最高警告 `/W4 /WX`)。
+- **Linux**: GCC 13+ / Clang 16+（同時驗證 **epoll** 與 **io_uring** 雙引擎）。
+- **macOS**: AppleClang 15+（**kqueue** 引擎）。
+- 測試覆蓋全套單元測試、非同步 Logger 測試、API 文件測試與高併發壓力測試。
