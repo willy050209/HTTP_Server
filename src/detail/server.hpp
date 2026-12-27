@@ -52,6 +52,7 @@ private:
     int m_listen_family{AF_INET};
     LPFN_ACCEPTEX m_fn_accept_ex{nullptr};
     LPFN_GETACCEPTEXSOCKADDRS m_fn_get_accept_ex_sockaddrs{nullptr};
+    LPFN_TRANSMITFILE m_fn_transmit_file{nullptr};
     std::vector<std::unique_ptr<AcceptContext>> m_accept_pool{};
 #else
     std::unique_ptr<detail::IOMultiplexer> m_multiplexer;
@@ -420,7 +421,21 @@ private:
                        &bytes, NULL, NULL) == SOCKET_ERROR || !m_fn_get_accept_ex_sockaddrs) {
             return false;
         }
+        GUID tf_guid = WSAID_TRANSMITFILE;
+        ::WSAIoctl(m_listen_socket, SIO_GET_EXTENSION_FUNCTION_POINTER,
+                   &tf_guid, sizeof(tf_guid),
+                   &m_fn_transmit_file, sizeof(m_fn_transmit_file),
+                   &bytes, NULL, NULL);
         return true;
+    }
+
+    static auto clear_write_queue_locked(const std::shared_ptr<ConnectionSession>& session) noexcept -> void {
+        for (auto& ch : session->write_queue) {
+            ch.close_file_handle();
+        }
+        session->write_queue.clear();
+        session->write_in_progress = false;
+        session->is_writing.store(false, std::memory_order_release);
     }
 
     static auto format_sockaddr_ip(const sockaddr* addr) -> std::string {
@@ -588,7 +603,15 @@ private:
                     }
                     session->header_parsed = true;
                     session->content_length = inspect.content_length;
+                    session->is_chunked = inspect.is_chunked;
+                    session->chunked_decoder.reset();
                     session->keep_alive = inspect.keep_alive;
+
+                    if (inspect.expect_continue) {
+                        WriteChunk cont;
+                        cont.header = "HTTP/1.1 100 Continue\r\n\r\n";
+                        enqueue_write(session, std::move(cont));
+                    }
                 } else {
                     if (session->rx_buffer.size() > m_limits.max_header_size) {
                         send_error_response(session, 413, "Header Size Exceeds Limit", true);
@@ -599,6 +622,49 @@ private:
             }
 
             if (session->header_parsed) {
+                if (session->is_chunked) {
+                    if (session->rx_buffer.size() < session->header_length) break;
+                    const string_view chunk_input = string_view(session->rx_buffer).substr(session->header_length);
+                    std::size_t consumed = 0;
+                    const auto dec_res = session->chunked_decoder.feed(chunk_input, m_limits.max_body_size, consumed);
+                    if (dec_res == detail::ChunkedDecoder::Result::Error) {
+                        send_error_response(session, 400, "Malformed Chunked Body", true);
+                        should_disconnect = true;
+                        break;
+                    }
+                    if (dec_res == detail::ChunkedDecoder::Result::PayloadTooLarge) {
+                        send_error_response(session, 413, "Payload Too Large", true);
+                        should_disconnect = true;
+                        break;
+                    }
+                    if (dec_res == detail::ChunkedDecoder::Result::NeedMore) {
+                        session->rx_buffer.erase(session->header_length, consumed);
+                        break;
+                    }
+                    // Chunked body finished! Assemble header + decoded body.
+                    std::string full_request = session->rx_buffer.substr(0, session->header_length);
+                    full_request.append(session->chunked_decoder.decoded_body());
+                    session->rx_buffer.erase(0, session->header_length + consumed);
+                    if (session->rx_buffer.empty() && session->rx_buffer.capacity() > m_limits.rx_buffer_shrink_threshold) {
+                        std::string fresh;
+                        fresh.reserve(4096);
+                        session->rx_buffer.swap(fresh);
+                    }
+                    const bool keep = session->keep_alive;
+                    session->header_parsed = false;
+                    session->content_length = 0;
+                    session->header_length = 0;
+                    session->is_chunked = false;
+                    session->chunked_decoder.reset();
+
+                    handle_http_request(session, full_request, keep);
+                    if (!keep) {
+                        should_disconnect = true;
+                        break;
+                    }
+                    continue;
+                }
+
                 const std::size_t total_expected = session->header_length + session->content_length;
                 if (session->rx_buffer.size() >= total_expected) {
                     std::string full_request = session->rx_buffer.substr(0, total_expected);
@@ -703,6 +769,94 @@ private:
             }
 
             WriteChunk& front = session->write_queue.front();
+
+            // Zero-copy Windows TransmitFile path for static file & Range responses.
+            // 靜態檔案與 Range 回應使用 Windows TransmitFile 零拷貝傳輸路徑。
+            if (front.is_file && m_fn_transmit_file) {
+                if (front.file_handle == INVALID_HANDLE_VALUE) {
+                    front.file_handle = ::CreateFileA(
+                        front.file_path.c_str(),
+                        GENERIC_READ,
+                        FILE_SHARE_READ,
+                        NULL,
+                        OPEN_EXISTING,
+                        FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN,
+                        NULL
+                    );
+                    if (front.file_handle == INVALID_HANDLE_VALUE) {
+                        clear_write_queue_locked(session);
+                        out_write_error = true;
+                        return;
+                    }
+                }
+
+                static constexpr std::uint64_t MAX_TF_SLICE = 16ULL * 1024ULL * 1024ULL;
+                const std::uint64_t slice = (front.file_remaining > MAX_TF_SLICE) ? MAX_TF_SLICE : front.file_remaining;
+                const bool send_hdr = (front.header_offset < front.header.size());
+
+                TRANSMIT_FILE_BUFFERS* tf_buf_ptr = nullptr;
+                if (send_hdr) {
+                    front.tf_buffers.Head = const_cast<char*>(front.header.data() + front.header_offset);
+                    front.tf_buffers.HeadLength = static_cast<DWORD>(front.header.size() - front.header_offset);
+                    front.tf_buffers.Tail = nullptr;
+                    front.tf_buffers.TailLength = 0;
+                    tf_buf_ptr = &front.tf_buffers;
+                }
+
+                ZeroMemory(&session->write_io.ov.overlapped, sizeof(OVERLAPPED));
+                session->write_io.ov.op_type = IOOperation::WRITE;
+                session->write_io.ov.ctx = &session->write_io;
+                session->write_io.op_type = IOOperation::WRITE;
+                session->write_io.socket = session->socket;
+                session->write_io.owner = session;
+                session->write_io.ov.overlapped.Offset = static_cast<DWORD>(front.file_offset & 0xFFFFFFFFULL);
+                session->write_io.ov.overlapped.OffsetHigh = static_cast<DWORD>((front.file_offset >> 32) & 0xFFFFFFFFULL);
+                front.tf_in_flight = true;
+                m_pending_io.fetch_add(1, std::memory_order_acq_rel);
+
+                const BOOL tf_ok = m_fn_transmit_file(
+                    session->socket,
+                    front.file_handle,
+                    static_cast<DWORD>(slice),
+                    0,
+                    &session->write_io.ov.overlapped,
+                    tf_buf_ptr,
+                    0
+                );
+                if (!tf_ok) {
+                    if (WSAGetLastError() == ERROR_IO_PENDING) {
+                        return;
+                    }
+                    auto release = std::move(session->write_io.owner);
+                    (void)release;
+                    m_pending_io.fetch_sub(1, std::memory_order_acq_rel);
+                    clear_write_queue_locked(session);
+                    out_write_error = true;
+                    return;
+                }
+                if (!session->skip_iocp_on_success) {
+                    return;
+                }
+                auto release = std::move(session->write_io.owner);
+                (void)release;
+                m_pending_io.fetch_sub(1, std::memory_order_acq_rel);
+                front.tf_in_flight = false;
+                if (send_hdr) front.header_offset = front.header.size();
+                front.file_offset += slice;
+                front.file_remaining -= slice;
+                if (front.is_complete()) {
+                    front.close_file_handle();
+                    const bool close_after = front.close_after;
+                    session->write_queue.pop_front();
+                    if (close_after) {
+                        clear_write_queue_locked(session);
+                        out_need_close = true;
+                        return;
+                    }
+                }
+                continue;
+            }
+
             DWORD buf_count = 0;
 
             if (front.header_offset < front.header.size()) {
@@ -1015,9 +1169,7 @@ private:
         close_socket(sock);
         {
             std::lock_guard<std::mutex> wlock(session->write_mutex);
-            session->write_queue.clear();
-            session->write_in_progress = false;
-            session->is_writing.store(false, std::memory_order_release);
+            clear_write_queue_locked(session);
         }
 #else
         if (m_multiplexer) {
@@ -1068,9 +1220,7 @@ private:
             if (!result || bytes_transferred == 0 || session->closed.load(std::memory_order_acquire)) {
                 if (io_data->op_type == IOOperation::WRITE) {
                     std::lock_guard<std::mutex> wlock(session->write_mutex);
-                    session->write_queue.clear();
-                    session->write_in_progress = false;
-                    session->is_writing.store(false, std::memory_order_release);
+                    clear_write_queue_locked(session);
                 }
                 remove_session(client_socket);
                 continue;
@@ -1090,14 +1240,31 @@ private:
                         session->is_writing.store(false, std::memory_order_release);
                     } else {
                         WriteChunk& front = session->write_queue.front();
-                        advance_write_chunk(front, static_cast<std::size_t>(bytes_transferred));
+                        if (front.tf_in_flight) {
+                            front.tf_in_flight = false;
+                            std::size_t rem = static_cast<std::size_t>(bytes_transferred);
+                            if (front.header_offset < front.header.size()) {
+                                const std::size_t h_rem = front.header.size() - front.header_offset;
+                                const std::size_t used = (rem < h_rem) ? rem : h_rem;
+                                front.header_offset += used;
+                                rem -= used;
+                            }
+                            if (rem > 0 && front.file_remaining > 0) {
+                                const std::uint64_t f_used = (static_cast<std::uint64_t>(rem) < front.file_remaining)
+                                    ? static_cast<std::uint64_t>(rem)
+                                    : front.file_remaining;
+                                front.file_offset += f_used;
+                                front.file_remaining -= f_used;
+                            }
+                        } else {
+                            advance_write_chunk(front, static_cast<std::size_t>(bytes_transferred));
+                        }
                         if (front.is_complete()) {
+                            front.close_file_handle();
                             const bool close_after = front.close_after;
                             session->write_queue.pop_front();
                             if (close_after) {
-                                session->write_queue.clear();
-                                session->write_in_progress = false;
-                                session->is_writing.store(false, std::memory_order_release);
+                                clear_write_queue_locked(session);
                                 need_close = true;
                             } else if (!session->write_queue.empty()) {
                                 issue_write_loop_locked(session, need_close, write_error);
@@ -1175,22 +1342,47 @@ private:
         send_response_scatter(session, res, !close_after);
     }
 
-    auto send_response_scatter(const std::shared_ptr<ConnectionSession>& session, Response& res, const bool keep_alive_override = true) noexcept -> void {
+    auto send_response_scatter(const std::shared_ptr<ConnectionSession>& session, Response& res, const bool keep_alive_override = true, const bool suppress_body = false) noexcept -> void {
         if (!session) return;
         res.keep_alive = keep_alive_override;
 #if defined(HTTPLIB23_PLATFORM_WINDOWS)
         WriteChunk chunk;
         chunk.header = res.serialize_headers();
-        chunk.body = std::move(res.body);
         chunk.close_after = !keep_alive_override;
+        if (!suppress_body) {
+            if (res.file.active) {
+                chunk.is_file = true;
+                chunk.file_path = std::move(res.file.path);
+                chunk.file_offset = res.file.offset;
+                chunk.file_remaining = res.file.length;
+            } else {
+                chunk.body = std::move(res.body);
+            }
+        }
         enqueue_write(session, std::move(chunk));
 #else
         std::string header_buf = res.serialize_headers();
+        std::string body_buf;
+        if (!suppress_body) {
+            if (res.file.active) {
+                // POSIX fallback reads range into memory; zero-copy sendfile() tracked in Linux Issue #4.
+                std::ifstream ifs(res.file.path, std::ios::binary);
+                if (ifs) {
+                    ifs.seekg(static_cast<std::streamoff>(res.file.offset));
+                    body_buf.resize(static_cast<std::size_t>(res.file.length));
+                    if (res.file.length > 0) {
+                        ifs.read(&body_buf[0], static_cast<std::streamsize>(res.file.length));
+                    }
+                }
+            } else {
+                body_buf = std::move(res.body);
+            }
+        }
         struct iovec iov[2];
         iov[0].iov_base = const_cast<char*>(header_buf.data());
         iov[0].iov_len = header_buf.size();
-        iov[1].iov_base = const_cast<char*>(res.body.data());
-        iov[1].iov_len = res.body.size();
+        iov[1].iov_base = const_cast<char*>(body_buf.data());
+        iov[1].iov_len = body_buf.size();
 
         const ssize_t bytes_written = ::writev(session->socket, iov, 2);
         (void)bytes_written;
@@ -1272,7 +1464,9 @@ private:
         if (proceed) {
             HandlerFunc handler;
             std::unordered_map<std::string, std::string> path_params;
-            if (m_router.match(req.method, req.path, handler, path_params)) {
+            // Allow HEAD requests to transparently reuse GET handlers (body suppressed on wire).
+            // 允許 HEAD 請求自動共用 GET 路由處理器（並於傳輸層自動略過 Body）。
+            if (m_router.match(req.method, req.path, handler, path_params, /*allow_get_fallback=*/true)) {
                 req.path_params = std::move(path_params);
                 try {
                     handler(req, res);
@@ -1289,7 +1483,7 @@ private:
             }
         }
 
-        send_response_scatter(session, res, keep_alive_req);
+        send_response_scatter(session, res, keep_alive_req, /*suppress_body=*/(req.method == Method::HEAD));
     }
 };
 

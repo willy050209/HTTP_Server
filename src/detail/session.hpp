@@ -9,6 +9,7 @@
 
 #include "platform.hpp"
 #include "compat.hpp"
+#include "utils.hpp"
 
 namespace httplib23 {
 
@@ -19,8 +20,8 @@ namespace httplib23 {
 struct ConnectionSession;
 
 /// <summary>
-/// Represents a single queued HTTP response or streaming frame to be sent asynchronously.
-/// 代表單筆待非同步傳送的 HTTP 回應或串流訊框。
+/// Represents a single queued HTTP response, file transfer, or streaming frame to be sent asynchronously.
+/// 代表單筆待非同步傳送的 HTTP 回應、零拷貝檔案傳輸或串流訊框。
 /// </summary>
 struct WriteChunk {
     std::string header{};
@@ -28,12 +29,37 @@ struct WriteChunk {
     std::size_t header_offset{0};
     std::size_t body_offset{0};
     bool close_after{false};
+    bool is_file{false};
+    std::string file_path{};
+    std::uint64_t file_offset{0};
+    std::uint64_t file_remaining{0};
+#if defined(HTTPLIB23_PLATFORM_WINDOWS)
+    HANDLE file_handle{INVALID_HANDLE_VALUE};
+    TRANSMIT_FILE_BUFFERS tf_buffers{};
+    bool tf_in_flight{false};
+#endif
 
     /// <summary>
-    /// Returns true when both header and body have been completely written.
-    /// 當標頭與主體皆已完整寫出時回傳 true。
+    /// Releases any OS file handle associated with this chunk.
+    /// 釋放與本傳輸項目關聯的作業系統檔案控制代碼。
+    /// </summary>
+    auto close_file_handle() noexcept -> void {
+#if defined(HTTPLIB23_PLATFORM_WINDOWS)
+        if (file_handle != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(file_handle);
+            file_handle = INVALID_HANDLE_VALUE;
+        }
+#endif
+    }
+
+    /// <summary>
+    /// Returns true when header, body, and any file range have been completely written.
+    /// 當標頭、主體與所有檔案區段皆已完整寫出時回傳 true。
     /// </summary>
     COMPAT_NODISCARD auto is_complete() const noexcept -> bool {
+        if (is_file) {
+            return header_offset >= header.size() && file_remaining == 0;
+        }
         return header_offset >= header.size() && body_offset >= body.size();
     }
 };
@@ -95,6 +121,8 @@ struct ConnectionSession {
     bool header_parsed{false};
     std::size_t content_length{0};
     std::size_t header_length{0};
+    bool is_chunked{false};
+    detail::ChunkedDecoder chunked_decoder{};
     bool keep_alive{true};
     std::atomic<bool> closed{false};
 
@@ -127,10 +155,15 @@ struct ConnectionSession {
         header_parsed = false;
         content_length = 0;
         header_length = 0;
+        is_chunked = false;
+        chunked_decoder.reset();
         keep_alive = true;
         closed.store(false, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lock(write_mutex);
+            for (auto& ch : write_queue) {
+                ch.close_file_handle();
+            }
             write_queue.clear();
             write_in_progress = false;
         }

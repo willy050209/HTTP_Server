@@ -70,17 +70,57 @@ struct Request {
     }
 };
 
+struct FileResponseSpec {
+    std::string path{};
+    std::uint64_t offset{0};
+    std::uint64_t length{0};
+    std::uint64_t total_size{0};
+    bool active{false};
+};
+
 struct Response {
     int32_t status = 200;
     HeaderMap headers;
     std::string body;
+    bool chunked{false};
+    FileResponseSpec file{};
 
     void set_content(const string_view content, const string_view content_type = "text/plain") {
         if (detail::contains_crlf(content_type)) {
             throw std::invalid_argument("CRLF injection detected in Content-Type");
         }
+        file.active = false;
         body = std::string(content);
         headers["Content-Type"] = std::string(content_type);
+    }
+
+    /// <summary>
+    /// Configures the response to transmit a file range using OS zero-copy (Windows TransmitFile).
+    /// 設定回應以作業系統零拷貝（Windows TransmitFile）傳輸指定檔案區段。
+    /// </summary>
+    auto set_file(
+        std::string file_path,
+        const string_view content_type,
+        const std::uint64_t offset,
+        const std::uint64_t length,
+        const std::uint64_t total_size
+    ) -> void {
+        if (detail::contains_crlf(content_type)) {
+            throw std::invalid_argument("CRLF injection detected in Content-Type");
+        }
+        body.clear();
+        file.path = std::move(file_path);
+        file.offset = offset;
+        file.length = length;
+        file.total_size = total_size;
+        file.active = true;
+        chunked = false;
+        headers["Content-Type"] = std::string(content_type);
+        headers["Accept-Ranges"] = "bytes";
+    }
+
+    auto set_chunked(const bool enable = true) noexcept -> void {
+        chunked = enable;
     }
 
     void set_json(std::string json_content) {
@@ -110,6 +150,7 @@ struct Response {
         res += "HTTP/1.1 " + std::to_string(status) + " " + std::string(get_status_message(status)) + "\r\n";
 
         bool has_content_length = false;
+        bool has_transfer_encoding = false;
         bool has_server = false;
         bool has_connection = false;
 
@@ -117,13 +158,19 @@ struct Response {
             const auto& k = kv.first;
             const auto& v = kv.second;
             if (CaseInsensitiveCompare{}(k, "Content-Length")) has_content_length = true;
+            if (CaseInsensitiveCompare{}(k, "Transfer-Encoding")) has_transfer_encoding = true;
             if (CaseInsensitiveCompare{}(k, "Server")) has_server = true;
             if (CaseInsensitiveCompare{}(k, "Connection")) has_connection = true;
             res += k + ": " + v + "\r\n";
         }
 
-        if (!has_content_length) {
-            res += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+        if (chunked) {
+            if (!has_transfer_encoding) {
+                res += "Transfer-Encoding: chunked\r\n";
+            }
+        } else if (!has_content_length) {
+            const std::uint64_t len = file.active ? file.length : static_cast<std::uint64_t>(body.size());
+            res += "Content-Length: " + std::to_string(len) + "\r\n";
         }
         if (!has_server) {
             res += "Server: httplib23/1.0 (High Performance Engine)\r\n";

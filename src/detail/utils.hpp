@@ -487,6 +487,261 @@ COMPAT_NODISCARD inline auto inspect_request_headers(
     return out;
 }
 
+/// <summary>
+/// Incremental RFC 7230 Transfer-Encoding: chunked body decoder.
+/// 增量式 RFC 7230 Transfer-Encoding: chunked 主體解碼器。
+/// </summary>
+class ChunkedDecoder {
+public:
+    enum class Result : std::uint8_t {
+        NeedMore,
+        Done,
+        Error,
+        PayloadTooLarge
+    };
+
+private:
+    enum class State : std::uint8_t {
+        SizeLine,
+        ChunkData,
+        ChunkDataCR,
+        ChunkDataLF,
+        TrailerLine,
+        Finished
+    };
+
+    State m_state{State::SizeLine};
+    std::string m_line{};
+    std::size_t m_chunk_remaining{0};
+    std::string m_body{};
+
+    static auto parse_hex_size(const string_view sv, std::size_t& out) noexcept -> bool {
+        // Strip optional chunk extensions (;ext=val).
+        const std::size_t semi = sv.find(';');
+        const string_view num_sv = trim(semi == string_view::npos ? sv : sv.substr(0, semi));
+        if (num_sv.empty()) return false;
+        std::size_t value = 0;
+        for (std::size_t i = 0; i < num_sv.size(); ++i) {
+            const char c = num_sv[i];
+            std::size_t digit = 0;
+            if (c >= '0' && c <= '9') digit = static_cast<std::size_t>(c - '0');
+            else if (c >= 'a' && c <= 'f') digit = static_cast<std::size_t>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') digit = static_cast<std::size_t>(c - 'A' + 10);
+            else return false;
+            if (value > (std::numeric_limits<std::size_t>::max() >> 4)) return false;
+            value = (value << 4) | digit;
+        }
+        out = value;
+        return true;
+    }
+
+public:
+    auto reset() noexcept -> void {
+        m_state = State::SizeLine;
+        m_line.clear();
+        m_chunk_remaining = 0;
+        m_body.clear();
+    }
+
+    COMPAT_NODISCARD auto decoded_body() noexcept -> std::string& { return m_body; }
+    COMPAT_NODISCARD auto decoded_body() const noexcept -> const std::string& { return m_body; }
+
+    COMPAT_NODISCARD auto feed(
+        const string_view input,
+        const std::size_t max_body_size,
+        std::size_t& out_consumed
+    ) -> Result {
+        out_consumed = 0;
+        std::size_t i = 0;
+
+        while (i < input.size()) {
+            switch (m_state) {
+                case State::SizeLine: {
+                    const char c = input[i++];
+                    if (c == '\n') {
+                        if (!m_line.empty() && m_line.back() == '\r') m_line.pop_back();
+                        std::size_t chunk_sz = 0;
+                        if (!parse_hex_size(m_line, chunk_sz)) {
+                            out_consumed = i;
+                            return Result::Error;
+                        }
+                        m_line.clear();
+                        if (chunk_sz == 0) {
+                            m_state = State::TrailerLine;
+                        } else {
+                            if (chunk_sz > max_body_size || m_body.size() > max_body_size - chunk_sz) {
+                                out_consumed = i;
+                                return Result::PayloadTooLarge;
+                            }
+                            m_chunk_remaining = chunk_sz;
+                            m_state = State::ChunkData;
+                        }
+                    } else {
+                        if (m_line.size() >= 1024) {
+                            out_consumed = i;
+                            return Result::Error;
+                        }
+                        m_line.push_back(c);
+                    }
+                    break;
+                }
+                case State::ChunkData: {
+                    const std::size_t avail = input.size() - i;
+                    const std::size_t take = (avail < m_chunk_remaining) ? avail : m_chunk_remaining;
+                    m_body.append(input.data() + i, take);
+                    i += take;
+                    m_chunk_remaining -= take;
+                    if (m_chunk_remaining == 0) {
+                        m_state = State::ChunkDataCR;
+                    }
+                    break;
+                }
+                case State::ChunkDataCR: {
+                    const char c = input[i++];
+                    if (c == '\r') {
+                        m_state = State::ChunkDataLF;
+                    } else if (c == '\n') {
+                        m_state = State::SizeLine;
+                    } else {
+                        out_consumed = i;
+                        return Result::Error;
+                    }
+                    break;
+                }
+                case State::ChunkDataLF: {
+                    const char c = input[i++];
+                    if (c != '\n') {
+                        out_consumed = i;
+                        return Result::Error;
+                    }
+                    m_state = State::SizeLine;
+                    break;
+                }
+                case State::TrailerLine: {
+                    const char c = input[i++];
+                    if (c == '\n') {
+                        if (!m_line.empty() && m_line.back() == '\r') m_line.pop_back();
+                        if (m_line.empty()) {
+                            m_state = State::Finished;
+                            out_consumed = i;
+                            return Result::Done;
+                        }
+                        m_line.clear();
+                    } else {
+                        if (m_line.size() >= 4096) {
+                            out_consumed = i;
+                            return Result::Error;
+                        }
+                        m_line.push_back(c);
+                    }
+                    break;
+                }
+                case State::Finished:
+                    out_consumed = i;
+                    return Result::Done;
+            }
+        }
+
+        out_consumed = i;
+        return (m_state == State::Finished) ? Result::Done : Result::NeedMore;
+    }
+};
+
+/// <summary>
+/// Encodes a single data slice as an RFC 7230 HTTP chunk.
+/// 將資料切片編碼為單一 RFC 7230 HTTP Chunk。
+/// </summary>
+COMPAT_NODISCARD inline auto encode_chunk(const string_view data) -> std::string {
+    char len_buf[32]{};
+    const int n = std::snprintf(len_buf, sizeof(len_buf), "%zx\r\n", data.size());
+    std::string out;
+    if (n > 0) {
+        out.reserve(static_cast<std::size_t>(n) + data.size() + 2);
+        out.append(len_buf, static_cast<std::size_t>(n));
+    }
+    out.append(data.data(), data.size());
+    out.append("\r\n", 2);
+    return out;
+}
+
+/// <summary>
+/// Parsed single byte range from an HTTP Range header (RFC 7233).
+/// 由 HTTP Range 標頭解析之單一位元組範圍（RFC 7233）。
+/// </summary>
+struct ByteRange {
+    enum class Status : std::uint8_t { Ok, Invalid, Unsatisfiable };
+    Status status{Status::Invalid};
+    std::uint64_t start{0};
+    std::uint64_t end{0}; // inclusive
+};
+
+COMPAT_NODISCARD inline auto parse_byte_range(
+    const string_view range_hdr,
+    const std::uint64_t total_size
+) noexcept -> ByteRange {
+    ByteRange br{};
+    const string_view trimmed = trim(range_hdr);
+    if (!starts_with(trimmed, "bytes=")) return br;
+    const string_view spec = trimmed.substr(6);
+    if (spec.find(',') != string_view::npos) return br; // Single-range only.
+    const std::size_t dash = spec.find('-');
+    if (dash == string_view::npos) return br;
+
+    const string_view start_sv = trim(spec.substr(0, dash));
+    const string_view end_sv = trim(spec.substr(dash + 1));
+
+    if (total_size == 0) {
+        br.status = ByteRange::Status::Unsatisfiable;
+        return br;
+    }
+
+    auto parse_u64 = [](const string_view s, std::uint64_t& out) noexcept -> bool {
+        if (s.empty()) return false;
+        for (std::size_t i = 0; i < s.size(); ++i) {
+            if (s[i] < '0' || s[i] > '9') return false;
+        }
+        const auto res = compat::from_chars(s.data(), s.data() + s.size(), out);
+        return res.ec == std::errc{} && res.ptr == s.data() + s.size();
+    };
+
+    if (start_sv.empty() && end_sv.empty()) return br;
+
+    if (start_sv.empty()) {
+        // Suffix range: bytes=-N
+        std::uint64_t suffix = 0;
+        if (!parse_u64(end_sv, suffix) || suffix == 0) {
+            br.status = ByteRange::Status::Unsatisfiable;
+            return br;
+        }
+        br.start = (suffix >= total_size) ? 0 : (total_size - suffix);
+        br.end = total_size - 1;
+        br.status = ByteRange::Status::Ok;
+        return br;
+    }
+
+    std::uint64_t start = 0;
+    if (!parse_u64(start_sv, start)) return br;
+    if (start >= total_size) {
+        br.status = ByteRange::Status::Unsatisfiable;
+        return br;
+    }
+
+    std::uint64_t end = total_size - 1;
+    if (!end_sv.empty()) {
+        if (!parse_u64(end_sv, end)) return br;
+        if (end < start) {
+            br.status = ByteRange::Status::Unsatisfiable;
+            return br;
+        }
+        if (end >= total_size) end = total_size - 1;
+    }
+
+    br.start = start;
+    br.end = end;
+    br.status = ByteRange::Status::Ok;
+    return br;
+}
+
 } // namespace detail
 
 } // namespace httplib23

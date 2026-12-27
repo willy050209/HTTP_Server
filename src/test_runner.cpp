@@ -911,6 +911,160 @@ void test_security_and_resilience() {
     std::println("  -> Security & Production Resilience tests passed!");
 }
 
+/// <summary>
+/// P2 Part 1 測試: Chunked 編碼、Expect: 100-continue、HEAD、Range (206/416) 與 TransmitFile 零拷貝。
+/// </summary>
+void test_http11_semantics() {
+    std::println("[TEST] Running HTTP/1.1 Semantics & TransmitFile Tests...");
+
+    // Create temporary test file for TransmitFile & Range tests
+    const std::string tmp_path = "build/httplib23_range_test.bin";
+    std::string file_data;
+    file_data.reserve(4096);
+    for (std::size_t i = 0; i < 4096; ++i) {
+        file_data.push_back(static_cast<char>('0' + (i % 10)));
+    }
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        assert(ofs.is_open());
+        ofs.write(file_data.data(), static_cast<std::streamsize>(file_data.size()));
+    }
+
+    httplib23::Server server;
+    server.enable_docs(false);
+
+    server.Post("/chunked").handle([](const httplib23::Request& req, httplib23::Response& res) {
+        res.set_content(req.body, "text/plain");
+    });
+
+    server.Get("/hello").handle([](const httplib23::Request&, httplib23::Response& res) {
+        res.set_content("Hello World!", "text/plain");
+    });
+
+    server.Get("/file").handle([&tmp_path, &file_data](const httplib23::Request& req, httplib23::Response& res) {
+        const std::uint64_t total = static_cast<std::uint64_t>(file_data.size());
+        const auto range_opt = req.get_header_view("Range");
+        if (range_opt.has_value()) {
+            const auto br = httplib23::detail::parse_byte_range(*range_opt, total);
+            if (br.status == httplib23::detail::ByteRange::Status::Unsatisfiable) {
+                res.status = 416;
+                res.set_header("Content-Range", "bytes */" + std::to_string(total));
+                res.set_content("Range Not Satisfiable", "text/plain");
+                return;
+            }
+            if (br.status == httplib23::detail::ByteRange::Status::Ok) {
+                const std::uint64_t len = br.end - br.start + 1;
+                res.status = 206;
+                res.set_header("Content-Range", "bytes " + std::to_string(br.start) + "-" + std::to_string(br.end) + "/" + std::to_string(total));
+                res.set_file(tmp_path, "application/octet-stream", br.start, len, total);
+                return;
+            }
+        }
+        res.set_file(tmp_path, "application/octet-stream", 0, total, total);
+    });
+
+    const std::uint16_t port = 18088;
+    assert(server.listen("127.0.0.1", port) == true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    // 1. Chunked POST with chunk extension and trailer header
+    {
+        const std::string chunked_req =
+            "POST /chunked HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: close\r\n\r\n"
+            "5;ext=1\r\nHello\r\n"
+            "6\r\n World\r\n"
+            "0\r\nX-Trailer: done\r\n\r\n";
+        const std::string resp = raw_http_exchange(port, chunked_req);
+        assert(resp.find("200 OK") != std::string::npos);
+        assert(resp.find("Hello World") != std::string::npos);
+    }
+
+    // 2. Expect: 100-continue handshake
+    {
+        const socket_t sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        assert(sock != invalid_socket);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        assert(::connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != socket_error_val);
+
+        const char hdr[] =
+            "POST /chunked HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Content-Length: 4\r\n"
+            "Expect: 100-continue\r\n"
+            "Connection: close\r\n\r\n";
+        ::send(sock, hdr, static_cast<int>(sizeof(hdr) - 1), 0);
+
+        char cont_buf[128]{};
+        const ssize_t n1 = ::recv(sock, cont_buf, static_cast<int>(sizeof(cont_buf) - 1), 0);
+        assert(n1 > 0);
+        assert(std::string(cont_buf, static_cast<std::size_t>(n1)).find("100 Continue") != std::string::npos);
+
+        ::send(sock, "ping", 4, 0);
+        std::string final_resp;
+        char buf[1024];
+        while (true) {
+            const ssize_t n = ::recv(sock, buf, static_cast<int>(sizeof(buf)), 0);
+            if (n <= 0) break;
+            final_resp.append(buf, static_cast<std::size_t>(n));
+        }
+        close_socket(sock);
+        assert(final_resp.find("200 OK") != std::string::npos);
+        assert(final_resp.find("ping") != std::string::npos);
+    }
+
+    // 3. HEAD auto-skip body with GET fallback
+    {
+        const std::string resp = raw_http_exchange(port,
+            "HEAD /hello HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        const std::size_t sep = resp.find("\r\n\r\n");
+        assert(sep != std::string::npos);
+        const std::string hdrs = resp.substr(0, sep);
+        const std::string body = resp.substr(sep + 4);
+        assert(hdrs.find("200 OK") != std::string::npos);
+        assert(hdrs.find("Content-Length: 12") != std::string::npos);
+        assert(body.empty());
+    }
+
+    // 4. TransmitFile full download
+    {
+        const std::string resp = raw_http_exchange(port,
+            "GET /file HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        const std::size_t sep = resp.find("\r\n\r\n");
+        assert(sep != std::string::npos);
+        assert(resp.substr(0, sep).find("200 OK") != std::string::npos);
+        assert(resp.substr(sep + 4) == file_data);
+    }
+
+    // 5. Range: bytes=10-29 -> 206 Partial Content
+    {
+        const std::string resp = raw_http_exchange(port,
+            "GET /file HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=10-29\r\nConnection: close\r\n\r\n");
+        const std::size_t sep = resp.find("\r\n\r\n");
+        assert(sep != std::string::npos);
+        const std::string hdrs = resp.substr(0, sep);
+        assert(hdrs.find("206 Partial Content") != std::string::npos);
+        assert(hdrs.find("Content-Range: bytes 10-29/4096") != std::string::npos);
+        assert(resp.substr(sep + 4) == file_data.substr(10, 20));
+    }
+
+    // 6. Range: bytes=99999- -> 416 Range Not Satisfiable
+    {
+        const std::string resp = raw_http_exchange(port,
+            "GET /file HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=99999-\r\nConnection: close\r\n\r\n");
+        assert(resp.find("416 Range Not Satisfiable") != std::string::npos);
+    }
+
+    server.stop();
+    std::remove(tmp_path.c_str());
+    std::println("  -> HTTP/1.1 Semantics & TransmitFile tests passed!");
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::cout << std::unitbuf;
@@ -928,6 +1082,7 @@ int main() {
     test_doc_configuration();
     test_p0_iocp_stability();
     test_security_and_resilience();
+    test_http11_semantics();
 
     std::println("\n[ALL TESTS PASSED SUCCESSFULLY!]\n");
 
