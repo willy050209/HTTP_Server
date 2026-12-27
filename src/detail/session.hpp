@@ -10,6 +10,7 @@
 #include "platform.hpp"
 #include "compat.hpp"
 #include "utils.hpp"
+#include "websocket.hpp"
 
 namespace httplib23 {
 
@@ -123,6 +124,10 @@ struct ConnectionSession {
     std::size_t header_length{0};
     bool is_chunked{false};
     detail::ChunkedDecoder chunked_decoder{};
+    bool is_websocket{false};
+    WsFrameDecoder ws_decoder{};
+    std::shared_ptr<WebSocketSession> ws_session{};
+    WebSocketCallbacks ws_callbacks{};
     bool keep_alive{true};
     std::atomic<bool> closed{false};
 
@@ -157,6 +162,10 @@ struct ConnectionSession {
         header_length = 0;
         is_chunked = false;
         chunked_decoder.reset();
+        is_websocket = false;
+        ws_decoder.reset();
+        ws_session.reset();
+        ws_callbacks = WebSocketCallbacks{};
         keep_alive = true;
         closed.store(false, std::memory_order_relaxed);
         {

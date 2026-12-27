@@ -1693,6 +1693,133 @@ COMPAT_NODISCARD inline auto parse_byte_range(
     return br;
 }
 
+/// <summary>
+/// Pure zero-dependency RFC 3174 SHA-1 digest used for RFC 6455 WebSocket handshake.
+/// 零相依純 C++ RFC 3174 SHA-1 雜湊實作（供 RFC 6455 WebSocket 交握使用）。
+/// </summary>
+COMPAT_NODISCARD inline auto sha1_digest(const string_view input) -> std::string {
+    auto rotl32 = [](const std::uint32_t v, const std::uint32_t bits) noexcept -> std::uint32_t {
+        return (v << bits) | (v >> (32u - bits));
+    };
+
+    std::uint32_t h0 = 0x67452301u;
+    std::uint32_t h1 = 0xEFCDAB89u;
+    std::uint32_t h2 = 0x98BADCFEu;
+    std::uint32_t h3 = 0x10325476u;
+    std::uint32_t h4 = 0xC3D2E1F0u;
+
+    std::vector<std::uint8_t> msg(input.size());
+    if (!input.empty()) {
+        std::memcpy(msg.data(), input.data(), input.size());
+    }
+    const std::uint64_t bit_len = static_cast<std::uint64_t>(msg.size()) * 8ULL;
+    msg.push_back(0x80u);
+    while ((msg.size() % 64u) != 56u) {
+        msg.push_back(0x00u);
+    }
+    for (std::int32_t shift = 56; shift >= 0; shift -= 8) {
+        msg.push_back(static_cast<std::uint8_t>((bit_len >> shift) & 0xFFu));
+    }
+
+    for (std::size_t off = 0; off < msg.size(); off += 64u) {
+        std::uint32_t w[80]{};
+        for (std::size_t i = 0; i < 16u; ++i) {
+            w[i] = (static_cast<std::uint32_t>(msg[off + i * 4u]) << 24u) |
+                   (static_cast<std::uint32_t>(msg[off + i * 4u + 1u]) << 16u) |
+                   (static_cast<std::uint32_t>(msg[off + i * 4u + 2u]) << 8u) |
+                   static_cast<std::uint32_t>(msg[off + i * 4u + 3u]);
+        }
+        for (std::size_t i = 16u; i < 80u; ++i) {
+            w[i] = rotl32(w[i - 3u] ^ w[i - 8u] ^ w[i - 14u] ^ w[i - 16u], 1u);
+        }
+
+        std::uint32_t a = h0, b = h1, c = h2, d = h3, e = h4;
+        for (std::size_t i = 0; i < 80u; ++i) {
+            std::uint32_t f = 0;
+            std::uint32_t k = 0;
+            if (i < 20u) {
+                f = (b & c) | ((~b) & d);
+                k = 0x5A827999u;
+            } else if (i < 40u) {
+                f = b ^ c ^ d;
+                k = 0x6ED9EBA1u;
+            } else if (i < 60u) {
+                f = (b & c) | (b & d) | (c & d);
+                k = 0x8F1BBCDCu;
+            } else {
+                f = b ^ c ^ d;
+                k = 0xCA62C1D6u;
+            }
+            const std::uint32_t temp = rotl32(a, 5u) + f + e + k + w[i];
+            e = d;
+            d = c;
+            c = rotl32(b, 30u);
+            b = a;
+            a = temp;
+        }
+
+        h0 += a;
+        h1 += b;
+        h2 += c;
+        h3 += d;
+        h4 += e;
+    }
+
+    const std::uint32_t hs[5]{h0, h1, h2, h3, h4};
+    std::string digest(20u, '\0');
+    for (std::size_t i = 0; i < 5u; ++i) {
+        digest[i * 4u]      = static_cast<char>((hs[i] >> 24u) & 0xFFu);
+        digest[i * 4u + 1u] = static_cast<char>((hs[i] >> 16u) & 0xFFu);
+        digest[i * 4u + 2u] = static_cast<char>((hs[i] >> 8u) & 0xFFu);
+        digest[i * 4u + 3u] = static_cast<char>(hs[i] & 0xFFu);
+    }
+    return digest;
+}
+
+/// <summary>
+/// Encodes raw bytes to Base64 (RFC 4648).
+/// 將原始位元組編碼為 Base64（RFC 4648）。
+/// </summary>
+COMPAT_NODISCARD inline auto base64_encode(const string_view input) -> std::string {
+    static constexpr char TABLE[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((input.size() + 2u) / 3u) * 4u);
+
+    std::size_t i = 0;
+    while (i + 2u < input.size()) {
+        const std::uint32_t triple =
+            (static_cast<std::uint32_t>(static_cast<std::uint8_t>(input[i])) << 16u) |
+            (static_cast<std::uint32_t>(static_cast<std::uint8_t>(input[i + 1u])) << 8u) |
+            static_cast<std::uint32_t>(static_cast<std::uint8_t>(input[i + 2u]));
+        out.push_back(TABLE[(triple >> 18u) & 0x3Fu]);
+        out.push_back(TABLE[(triple >> 12u) & 0x3Fu]);
+        out.push_back(TABLE[(triple >> 6u) & 0x3Fu]);
+        out.push_back(TABLE[triple & 0x3Fu]);
+        i += 3u;
+    }
+
+    if (i < input.size()) {
+        const std::uint32_t b0 = static_cast<std::uint8_t>(input[i]);
+        const std::uint32_t b1 = (i + 1u < input.size()) ? static_cast<std::uint8_t>(input[i + 1u]) : 0u;
+        const std::uint32_t triple = (b0 << 16u) | (b1 << 8u);
+        out.push_back(TABLE[(triple >> 18u) & 0x3Fu]);
+        out.push_back(TABLE[(triple >> 12u) & 0x3Fu]);
+        out.push_back((i + 1u < input.size()) ? TABLE[(triple >> 6u) & 0x3Fu] : '=');
+        out.push_back('=');
+    }
+    return out;
+}
+
+/// <summary>
+/// Computes the RFC 6455 Sec-WebSocket-Accept header value from Sec-WebSocket-Key.
+/// 由 Sec-WebSocket-Key 計算 RFC 6455 Sec-WebSocket-Accept 回應標頭值。
+/// </summary>
+COMPAT_NODISCARD inline auto compute_websocket_accept(const string_view client_key) -> std::string {
+    std::string combined(trim(client_key));
+    combined += "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    return base64_encode(sha1_digest(combined));
+}
+
 } // namespace detail
 
 } // namespace httplib23
@@ -2131,6 +2258,22 @@ struct Response {
             throw std::invalid_argument("CRLF injection detected in Header key or value");
         }
         headers[std::move(key)] = std::move(value);
+    }
+
+    COMPAT_NODISCARD auto get_header_view(const string_view key) const noexcept -> optional<string_view> {
+#if defined(HTTPLIB23_CPP20)
+        const auto it = headers.find(key);
+#else
+        const auto it = headers.find(std::string(key));
+#endif
+        if (it != headers.end()) return string_view(it->second);
+        return nullopt;
+    }
+
+    COMPAT_NODISCARD auto get_header(const string_view key) const noexcept -> optional<std::string> {
+        const auto view = get_header_view(key);
+        if (view.has_value()) return std::string(*view);
+        return nullopt;
     }
 
     void set_redirect(const string_view location, const int32_t redirect_status = 302) {
@@ -2771,15 +2914,232 @@ public:
 // filepath: src/detail/middleware.hpp
 /**
  * @file middleware.hpp
- * @brief Built-in HTTP middleware components (CORS, Rate Limiter, Static Files).
- *        內建 HTTP 中介層元件（CORS、速率限制器、靜態檔案服務）。
+ * @brief Built-in production HTTP middleware factories: CORS, Token-Bucket Rate Limiter,
+ *        and Static Files with path traversal protection, HEAD, Range, and TransmitFile.
+ *        內建生產級 HTTP 中介層工廠：CORS、權杖桶速率限制器與靜態檔案服務（含路徑穿越防護、Range 與 TransmitFile）。
  */
 
 
+#if defined(HTTPLIB23_PLATFORM_WINDOWS)
+    #include <sys/stat.h>
+#else
+    #include <sys/stat.h>
+#endif
+
 namespace httplib23 {
 
-// Built-in middleware implementations are added in subsequent milestones.
-// 內建中介層實作將於後續里程碑加入。
+// ============================================================================
+// 13. Built-in Middleware Factories (CORS, Rate Limiter, Static Files)
+// ============================================================================
+
+struct CorsOptions {
+    std::string allow_origin{"*"};
+    std::string allow_methods{"GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD"};
+    std::string allow_headers{"Content-Type, Authorization, X-Requested-With"};
+    std::string expose_headers{};
+    bool allow_credentials{false};
+    std::int32_t max_age_seconds{600};
+};
+
+/// <summary>
+/// Creates a CORS middleware handling response headers and OPTIONS preflight requests.
+/// 建立處理 CORS 回應標頭與 OPTIONS 預檢請求之中介層。
+/// </summary>
+COMPAT_NODISCARD inline auto make_cors_middleware(CorsOptions opts = CorsOptions{}) -> std::function<bool(Request&, Response&)> {
+    return [opts](Request& req, Response& res) -> bool {
+        const auto origin_opt = req.get_header_view("Origin");
+        if (opts.allow_origin == "*" && !opts.allow_credentials) {
+            res.set_header("Access-Control-Allow-Origin", "*");
+        } else if (origin_opt.has_value() && (opts.allow_origin == "*" || *origin_opt == opts.allow_origin)) {
+            res.set_header("Access-Control-Allow-Origin", std::string(*origin_opt));
+            res.set_header("Vary", "Origin");
+        }
+        res.set_header("Access-Control-Allow-Methods", opts.allow_methods);
+        res.set_header("Access-Control-Allow-Headers", opts.allow_headers);
+        if (!opts.expose_headers.empty()) {
+            res.set_header("Access-Control-Expose-Headers", opts.expose_headers);
+        }
+        if (opts.allow_credentials) {
+            res.set_header("Access-Control-Allow-Credentials", "true");
+        }
+        if (req.method == Method::OPTIONS && req.get_header_view("Access-Control-Request-Method").has_value()) {
+            res.set_header("Access-Control-Max-Age", std::to_string(opts.max_age_seconds));
+            res.status = 204;
+            res.body.clear();
+            return false;
+        }
+        return true;
+    };
+}
+
+struct RateLimitOptions {
+    double requests_per_second{20.0};
+    double burst{20.0};
+    std::string key_header{}; // If empty, uses req.remote_ip
+};
+
+/// <summary>
+/// Creates a thread-safe per-client Token Bucket rate limiter middleware (HTTP 429).
+/// 建立執行緒安全之權杖桶速率限制器中介層（超限回傳 HTTP 429 與 Retry-After）。
+/// </summary>
+COMPAT_NODISCARD inline auto make_rate_limiter_middleware(RateLimitOptions opts = RateLimitOptions{}) -> std::function<bool(Request&, Response&)> {
+    struct Bucket {
+        double tokens{0.0};
+        std::chrono::steady_clock::time_point last_refill{};
+    };
+    struct State {
+        std::mutex mutex{};
+        std::unordered_map<std::string, Bucket> buckets{};
+    };
+    auto state = std::make_shared<State>();
+
+    return [opts, state](Request& req, Response& res) -> bool {
+        std::string key;
+        if (!opts.key_header.empty()) {
+            const auto hv = req.get_header_view(opts.key_header);
+            if (hv.has_value()) key = std::string(*hv);
+        }
+        if (key.empty()) {
+            key = req.remote_ip.empty() ? std::string("unknown") : req.remote_ip;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        bool allowed = false;
+        std::int32_t retry_after = 1;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            auto it = state->buckets.find(key);
+            if (it == state->buckets.end()) {
+                Bucket b;
+                b.tokens = opts.burst;
+                b.last_refill = now;
+                it = state->buckets.emplace(std::move(key), b).first;
+            }
+            const double elapsed_sec = std::chrono::duration<double>(now - it->second.last_refill).count();
+            if (elapsed_sec > 0.0) {
+                it->second.tokens += elapsed_sec * opts.requests_per_second;
+                if (it->second.tokens > opts.burst) {
+                    it->second.tokens = opts.burst;
+                }
+                it->second.last_refill = now;
+            }
+            if (it->second.tokens >= 1.0) {
+                it->second.tokens -= 1.0;
+                allowed = true;
+            } else {
+                const double deficit = 1.0 - it->second.tokens;
+                const double wait_sec = (opts.requests_per_second > 0.0) ? (deficit / opts.requests_per_second) : 1.0;
+                retry_after = static_cast<std::int32_t>(wait_sec) + 1;
+            }
+        }
+
+        if (!allowed) {
+            res.status = 429;
+            res.set_header("Retry-After", std::to_string(retry_after));
+            res.set_content("429 Too Many Requests", "text/plain");
+            return false;
+        }
+        return true;
+    };
+}
+
+struct StaticFilesOptions {
+    std::string url_prefix{"/static"};
+    std::string root_dir{"./public"};
+    std::string index_file{"index.html"};
+};
+
+namespace detail {
+
+COMPAT_NODISCARD inline auto is_safe_relative_subpath(const string_view rel) noexcept -> bool {
+    if (rel.find('\0') != string_view::npos) return false;
+    if (rel.find('\\') != string_view::npos) return false;
+    if (rel.find("..") != string_view::npos) return false;
+    if (rel.find(':') != string_view::npos) return false;
+    return true;
+}
+
+COMPAT_NODISCARD inline auto stat_regular_file_size(const std::string& path, std::uint64_t& out_size) noexcept -> bool {
+#if defined(HTTPLIB23_PLATFORM_WINDOWS)
+    struct _stat64 st{};
+    if (_stat64(path.c_str(), &st) != 0) return false;
+    if ((st.st_mode & _S_IFREG) == 0) return false;
+    out_size = static_cast<std::uint64_t>(st.st_size);
+    return true;
+#else
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) return false;
+    if (!S_ISREG(st.st_mode)) return false;
+    out_size = static_cast<std::uint64_t>(st.st_size);
+    return true;
+#endif
+}
+
+} // namespace detail
+
+/// <summary>
+/// Creates a static files middleware supporting path traversal defense, MIME detection,
+/// HTTP Range (206/416), HEAD, and zero-copy TransmitFile delivery.
+/// 建立靜態檔案服務中介層，支援路徑穿越防護、MIME 偵測、HTTP Range、HEAD 與 TransmitFile 零拷貝。
+/// </summary>
+COMPAT_NODISCARD inline auto make_static_files_middleware(StaticFilesOptions opts) -> std::function<bool(Request&, Response&)> {
+    // Normalize trailing slashes on prefix and root_dir.
+    while (opts.url_prefix.size() > 1 && opts.url_prefix.back() == '/') opts.url_prefix.pop_back();
+    while (opts.root_dir.size() > 1 && (opts.root_dir.back() == '/' || opts.root_dir.back() == '\\')) opts.root_dir.pop_back();
+
+    return [opts](Request& req, Response& res) -> bool {
+        if (req.method != Method::GET && req.method != Method::HEAD) return true;
+
+        const string_view req_path(req.path);
+        const string_view prefix(opts.url_prefix);
+        if (!detail::starts_with(req_path, prefix)) return true;
+        if (req_path.size() > prefix.size() && req_path[prefix.size()] != '/' && prefix != "/") return true;
+
+        string_view raw_sub = (prefix == "/") ? req_path : req_path.substr(prefix.size());
+        const std::string decoded_sub = detail::url_decode(raw_sub);
+        if (!detail::is_safe_relative_subpath(decoded_sub)) {
+            res.status = 403;
+            res.set_content("403 Forbidden", "text/plain");
+            return false;
+        }
+
+        std::string rel = decoded_sub;
+        if (rel.empty() || rel == "/") {
+            rel = "/" + opts.index_file;
+        } else if (rel.back() == '/') {
+            rel += opts.index_file;
+        }
+
+        const std::string full_path = opts.root_dir + rel;
+        std::uint64_t total_size = 0;
+        if (!detail::stat_regular_file_size(full_path, total_size)) {
+            return true; // Let router return 404 or handle dynamically.
+        }
+
+        const string_view mime = get_mime_type(full_path);
+        const auto range_opt = req.get_header_view("Range");
+        if (range_opt.has_value()) {
+            const auto br = detail::parse_byte_range(*range_opt, total_size);
+            if (br.status == detail::ByteRange::Status::Unsatisfiable) {
+                res.status = 416;
+                res.set_header("Content-Range", "bytes */" + std::to_string(total_size));
+                res.set_content("416 Range Not Satisfiable", "text/plain");
+                return false;
+            }
+            if (br.status == detail::ByteRange::Status::Ok) {
+                const std::uint64_t len = br.end - br.start + 1;
+                res.status = 206;
+                res.set_header("Content-Range", "bytes " + std::to_string(br.start) + "-" + std::to_string(br.end) + "/" + std::to_string(total_size));
+                res.set_file(full_path, mime, br.start, len, total_size);
+                return false;
+            }
+        }
+
+        res.status = 200;
+        res.set_file(full_path, mime, 0, total_size, total_size);
+        return false;
+    };
+}
 
 } // namespace httplib23
 // <<< END MODULE: src/detail/middleware.hpp
@@ -3183,15 +3543,304 @@ public:
 // filepath: src/detail/websocket.hpp
 /**
  * @file websocket.hpp
- * @brief Server-Sent Events (SSE) and WebSocket (RFC 6455) streaming abstractions.
- *        伺服器推送事件（SSE）與 WebSocket（RFC 6455）串流抽象介面。
+ * @brief Server-Sent Events (SSE) writer and WebSocket (RFC 6455) framing/session abstractions.
+ *        伺服器推送事件（SSE）寫入器與 WebSocket（RFC 6455）訊框編解碼/連線抽象。
  */
 
 
 namespace httplib23 {
 
-// SSE and WebSocket implementations are added in subsequent milestones.
-// SSE 與 WebSocket 實作將於後續里程碑加入。
+// ============================================================================
+// 11. Server-Sent Events (SSE) Streaming Writer
+// ============================================================================
+
+/// <summary>
+/// Asynchronous SSE event writer emitting RFC-compliant chunked text/event-stream frames.
+/// 非同步 SSE 事件寫入器，輸出符合規範之 Chunked text/event-stream 訊框。
+/// </summary>
+class SseWriter {
+public:
+    using SendFunc = std::function<bool(std::string)>;
+    using IsOpenFunc = std::function<bool()>;
+    using CloseFunc = std::function<void()>;
+
+private:
+    SendFunc m_send{};
+    IsOpenFunc m_is_open{};
+    CloseFunc m_close{};
+    std::atomic<bool> m_finished{false};
+
+public:
+    SseWriter(SendFunc send_fn, IsOpenFunc open_fn, CloseFunc close_fn)
+        : m_send(std::move(send_fn)), m_is_open(std::move(open_fn)), m_close(std::move(close_fn)) {}
+
+    COMPAT_NODISCARD auto is_open() const noexcept -> bool {
+        return !m_finished.load(std::memory_order_acquire) && m_is_open && m_is_open();
+    }
+
+    auto send_event(const string_view data, const string_view event_name = "", const string_view id = "") -> bool {
+        if (!is_open()) return false;
+        std::string frame;
+        frame.reserve(data.size() + event_name.size() + id.size() + 32);
+        if (!id.empty() && !detail::contains_crlf(id)) {
+            frame += "id: ";
+            frame.append(id.data(), id.size());
+            frame += "\n";
+        }
+        if (!event_name.empty() && !detail::contains_crlf(event_name)) {
+            frame += "event: ";
+            frame.append(event_name.data(), event_name.size());
+            frame += "\n";
+        }
+        std::size_t pos = 0;
+        while (pos <= data.size()) {
+            const std::size_t nl = data.find('\n', pos);
+            const std::size_t end = (nl == string_view::npos) ? data.size() : nl;
+            string_view line = data.substr(pos, end - pos);
+            if (!line.empty() && line[line.size() - 1] == '\r') {
+                line = line.substr(0, line.size() - 1);
+            }
+            frame += "data: ";
+            frame.append(line.data(), line.size());
+            frame += "\n";
+            if (nl == string_view::npos) break;
+            pos = nl + 1;
+        }
+        frame += "\n";
+        return m_send(detail::encode_chunk(frame));
+    }
+
+    auto send_comment(const string_view comment) -> bool {
+        if (!is_open() || detail::contains_crlf(comment)) return false;
+        std::string frame = ": ";
+        frame.append(comment.data(), comment.size());
+        frame += "\n\n";
+        return m_send(detail::encode_chunk(frame));
+    }
+
+    auto close() -> void {
+        if (!m_finished.exchange(true, std::memory_order_acq_rel)) {
+            if (m_send) {
+                const bool sent = m_send("0\r\n\r\n");
+                (void)sent;
+            }
+            if (m_close) m_close();
+        }
+    }
+};
+
+using SseHandler = std::function<void(const Request&, SseWriter&)>;
+
+// ============================================================================
+// 12. WebSocket (RFC 6455) Framing & Session
+// ============================================================================
+
+enum class WsOpcode : std::uint8_t {
+    Continuation = 0x0,
+    Text         = 0x1,
+    Binary       = 0x2,
+    Close        = 0x8,
+    Ping         = 0x9,
+    Pong         = 0xA
+};
+
+struct WsFrame {
+    bool fin{true};
+    WsOpcode opcode{WsOpcode::Text};
+    std::string payload{};
+};
+
+/// <summary>
+/// Encodes a server-to-client unmasked RFC 6455 WebSocket frame.
+/// 編碼伺服器至客戶端之未遮罩 RFC 6455 WebSocket 訊框。
+/// </summary>
+COMPAT_NODISCARD inline auto encode_ws_frame(
+    const WsOpcode opcode,
+    const string_view payload,
+    const bool fin = true
+) -> std::string {
+    std::string out;
+    out.reserve(payload.size() + 10u);
+
+    const std::uint8_t b0 = static_cast<std::uint8_t>((fin ? 0x80u : 0x00u) | (static_cast<std::uint8_t>(opcode) & 0x0Fu));
+    out.push_back(static_cast<char>(b0));
+
+    const std::size_t len = payload.size();
+    if (len <= 125u) {
+        out.push_back(static_cast<char>(static_cast<std::uint8_t>(len)));
+    } else if (len <= 65535u) {
+        out.push_back(static_cast<char>(126u));
+        out.push_back(static_cast<char>((len >> 8u) & 0xFFu));
+        out.push_back(static_cast<char>(len & 0xFFu));
+    } else {
+        out.push_back(static_cast<char>(127u));
+        const std::uint64_t len64 = static_cast<std::uint64_t>(len);
+        for (std::int32_t shift = 56; shift >= 0; shift -= 8) {
+            out.push_back(static_cast<char>((len64 >> shift) & 0xFFu));
+        }
+    }
+
+    if (len > 0) {
+        out.append(payload.data(), len);
+    }
+    return out;
+}
+
+/// <summary>
+/// Incremental RFC 6455 WebSocket frame decoder with payload size protection.
+/// 具負載上限防護之增量式 RFC 6455 WebSocket 訊框解碼器。
+/// </summary>
+class WsFrameDecoder {
+public:
+    enum class Result : std::uint8_t {
+        NeedMore,
+        FrameReady,
+        ProtocolError,
+        PayloadTooLarge
+    };
+
+private:
+    std::string m_buf{};
+
+public:
+    auto reset() noexcept -> void {
+        m_buf.clear();
+    }
+
+    auto append(const string_view bytes) -> void {
+        m_buf.append(bytes.data(), bytes.size());
+    }
+
+    COMPAT_NODISCARD auto next_frame(WsFrame& out_frame, const std::size_t max_payload_size) -> Result {
+        if (m_buf.size() < 2u) return Result::NeedMore;
+
+        const std::uint8_t b0 = static_cast<std::uint8_t>(m_buf[0]);
+        const std::uint8_t b1 = static_cast<std::uint8_t>(m_buf[1]);
+        const bool fin = (b0 & 0x80u) != 0;
+        const std::uint8_t op = static_cast<std::uint8_t>(b0 & 0x0Fu);
+        const bool masked = (b1 & 0x80u) != 0;
+        std::uint64_t payload_len = static_cast<std::uint64_t>(b1 & 0x7Fu);
+
+        std::size_t offset = 2u;
+        if (payload_len == 126u) {
+            if (m_buf.size() < offset + 2u) return Result::NeedMore;
+            payload_len = (static_cast<std::uint64_t>(static_cast<std::uint8_t>(m_buf[offset])) << 8u) |
+                          static_cast<std::uint64_t>(static_cast<std::uint8_t>(m_buf[offset + 1u]));
+            offset += 2u;
+        } else if (payload_len == 127u) {
+            if (m_buf.size() < offset + 8u) return Result::NeedMore;
+            payload_len = 0;
+            for (std::size_t i = 0; i < 8u; ++i) {
+                payload_len = (payload_len << 8u) | static_cast<std::uint64_t>(static_cast<std::uint8_t>(m_buf[offset + i]));
+            }
+            if ((payload_len & (1ULL << 63u)) != 0) return Result::ProtocolError;
+            offset += 8u;
+        }
+
+        if (payload_len > max_payload_size) {
+            return Result::PayloadTooLarge;
+        }
+
+        // Reject invalid reserved opcodes.
+        if ((op >= 3u && op <= 7u) || op >= 11u) {
+            return Result::ProtocolError;
+        }
+
+        std::uint8_t mask_key[4]{};
+        if (masked) {
+            if (m_buf.size() < offset + 4u) return Result::NeedMore;
+            for (std::size_t i = 0; i < 4u; ++i) {
+                mask_key[i] = static_cast<std::uint8_t>(m_buf[offset + i]);
+            }
+            offset += 4u;
+        }
+
+        const std::size_t total_len = offset + static_cast<std::size_t>(payload_len);
+        if (m_buf.size() < total_len) return Result::NeedMore;
+
+        out_frame.fin = fin;
+        out_frame.opcode = static_cast<WsOpcode>(op);
+        out_frame.payload.resize(static_cast<std::size_t>(payload_len));
+        for (std::size_t i = 0; i < static_cast<std::size_t>(payload_len); ++i) {
+            const std::uint8_t c = static_cast<std::uint8_t>(m_buf[offset + i]);
+            out_frame.payload[i] = static_cast<char>(masked ? (c ^ mask_key[i & 3u]) : c);
+        }
+
+        m_buf.erase(0, total_len);
+        return Result::FrameReady;
+    }
+};
+
+/// <summary>
+/// Thread-safe handle for sending WebSocket messages on an upgraded connection.
+/// 用於已升級連線之執行緒安全 WebSocket 訊息傳送控制項。
+/// </summary>
+class WebSocketSession {
+public:
+    using SendRawFunc = std::function<bool(std::string)>;
+    using IsOpenFunc = std::function<bool()>;
+    using CloseFunc = std::function<void()>;
+
+private:
+    SendRawFunc m_send{};
+    IsOpenFunc m_is_open{};
+    CloseFunc m_close{};
+    std::string m_remote_ip{};
+    std::atomic<bool> m_closed{false};
+
+public:
+    WebSocketSession(SendRawFunc send_fn, IsOpenFunc open_fn, CloseFunc close_fn, std::string ip = "")
+        : m_send(std::move(send_fn)), m_is_open(std::move(open_fn)), m_close(std::move(close_fn)), m_remote_ip(std::move(ip)) {}
+
+    COMPAT_NODISCARD auto is_open() const noexcept -> bool {
+        return !m_closed.load(std::memory_order_acquire) && m_is_open && m_is_open();
+    }
+
+    COMPAT_NODISCARD auto remote_ip() const noexcept -> const std::string& {
+        return m_remote_ip;
+    }
+
+    auto send_text(const string_view msg) -> bool {
+        if (!is_open()) return false;
+        return m_send(encode_ws_frame(WsOpcode::Text, msg, true));
+    }
+
+    auto send_binary(const string_view data) -> bool {
+        if (!is_open()) return false;
+        return m_send(encode_ws_frame(WsOpcode::Binary, data, true));
+    }
+
+    auto send_ping(const string_view payload = "") -> bool {
+        if (!is_open()) return false;
+        return m_send(encode_ws_frame(WsOpcode::Ping, payload, true));
+    }
+
+    auto send_pong(const string_view payload = "") -> bool {
+        if (!is_open()) return false;
+        return m_send(encode_ws_frame(WsOpcode::Pong, payload, true));
+    }
+
+    auto close(const std::uint16_t code = 1000u, const string_view reason = "") -> void {
+        if (!m_closed.exchange(true, std::memory_order_acq_rel)) {
+            std::string payload;
+            payload.push_back(static_cast<char>((code >> 8u) & 0xFFu));
+            payload.push_back(static_cast<char>(code & 0xFFu));
+            payload.append(reason.data(), reason.size());
+            if (m_send) {
+                const bool ok = m_send(encode_ws_frame(WsOpcode::Close, payload, true));
+                (void)ok;
+            }
+            if (m_close) m_close();
+        }
+    }
+};
+
+struct WebSocketCallbacks {
+    std::function<void(WebSocketSession&)> on_open{};
+    std::function<void(WebSocketSession&, string_view, bool)> on_message{};
+    std::function<void(WebSocketSession&, std::uint16_t, string_view)> on_close{};
+    std::function<void(WebSocketSession&, string_view)> on_error{};
+};
 
 } // namespace httplib23
 // <<< END MODULE: src/detail/websocket.hpp
@@ -3318,6 +3967,10 @@ struct ConnectionSession {
     std::size_t header_length{0};
     bool is_chunked{false};
     detail::ChunkedDecoder chunked_decoder{};
+    bool is_websocket{false};
+    WsFrameDecoder ws_decoder{};
+    std::shared_ptr<WebSocketSession> ws_session{};
+    WebSocketCallbacks ws_callbacks{};
     bool keep_alive{true};
     std::atomic<bool> closed{false};
 
@@ -3352,6 +4005,10 @@ struct ConnectionSession {
         header_length = 0;
         is_chunked = false;
         chunked_decoder.reset();
+        is_websocket = false;
+        ws_decoder.reset();
+        ws_session.reset();
+        ws_callbacks = WebSocketCallbacks{};
         keep_alive = true;
         closed.store(false, std::memory_order_relaxed);
         {
@@ -3480,6 +4137,8 @@ private:
     ServerLimits m_limits{};
     Router m_router;
     std::vector<MiddlewareFunc> m_middlewares;
+    std::unordered_map<std::string, SseHandler> m_sse_handlers{};
+    std::unordered_map<std::string, WebSocketCallbacks> m_ws_handlers{};
     std::unique_ptr<ThreadPool> m_pool;
     std::thread m_accept_thread;
     std::thread m_watchdog_thread;
@@ -3590,6 +4249,29 @@ public:
             throw std::invalid_argument("Middleware cannot be empty");
         }
         m_middlewares.push_back(std::move(mw));
+    }
+
+    /// <summary>
+    /// Registers a Server-Sent Events (SSE) streaming endpoint executed on the worker ThreadPool.
+    /// 註冊伺服器推送事件（SSE）串流端點，於背景 ThreadPool 執行以避免阻塞 IOCP 執行緒。
+    /// </summary>
+    auto Sse(std::string path, SseHandler handler) -> Server& {
+        if (!handler) {
+            throw std::invalid_argument("SSE handler cannot be empty");
+        }
+        m_sse_handlers[path] = std::move(handler);
+        m_router.add_route(Method::GET, std::move(path), "Server-Sent Events Stream");
+        return *this;
+    }
+
+    /// <summary>
+    /// Registers an RFC 6455 WebSocket endpoint handling Upgrade handshake and framed messaging.
+    /// 註冊 RFC 6455 WebSocket 端點，自動處理交握升級與訊框訊息派發。
+    /// </summary>
+    auto Ws(std::string path, WebSocketCallbacks callbacks) -> Server& {
+        m_ws_handlers[path] = std::move(callbacks);
+        m_router.add_route(Method::GET, std::move(path), "WebSocket Endpoint");
+        return *this;
     }
 
     bool listen(const std::string& host, const uint16_t port) {
@@ -4070,9 +4752,105 @@ private:
         post_read_loop(session);
     }
 
+    auto send_raw_bytes(const std::shared_ptr<ConnectionSession>& session, std::string bytes, const bool close_after = false) noexcept -> bool {
+        if (!session || session->closed.load(std::memory_order_acquire)) return false;
+        session->touch();
+#if defined(HTTPLIB23_PLATFORM_WINDOWS)
+        WriteChunk chunk;
+        chunk.header = std::move(bytes);
+        chunk.close_after = close_after;
+        enqueue_write(session, std::move(chunk));
+        return true;
+#else
+        std::size_t total = 0;
+        while (total < bytes.size()) {
+            const ssize_t n = ::send(session->socket, bytes.data() + total, bytes.size() - total, 0);
+            if (n <= 0) return false;
+            total += static_cast<std::size_t>(n);
+        }
+        if (close_after) {
+            ::shutdown(session->socket, SHUT_WR);
+            remove_session(session->socket);
+        }
+        return true;
+#endif
+    }
+
+    auto process_ws_bytes(const std::shared_ptr<ConnectionSession>& session, const char* data, const std::size_t len) noexcept -> bool {
+        session->touch();
+        session->ws_decoder.append(string_view(data, len));
+
+        while (!session->closed.load(std::memory_order_acquire)) {
+            WsFrame frame{};
+            const auto res = session->ws_decoder.next_frame(frame, m_limits.max_body_size);
+            if (res == WsFrameDecoder::Result::NeedMore) {
+                return true;
+            }
+            if (res == WsFrameDecoder::Result::PayloadTooLarge) {
+                if (session->ws_session) {
+                    if (session->ws_callbacks.on_error) {
+                        session->ws_callbacks.on_error(*session->ws_session, "WebSocket payload too large");
+                    }
+                    session->ws_session->close(1009u, "Message too big");
+                }
+                return false;
+            }
+            if (res == WsFrameDecoder::Result::ProtocolError) {
+                if (session->ws_session) {
+                    if (session->ws_callbacks.on_error) {
+                        session->ws_callbacks.on_error(*session->ws_session, "WebSocket protocol error");
+                    }
+                    session->ws_session->close(1002u, "Protocol error");
+                }
+                return false;
+            }
+
+            if (!session->ws_session) return false;
+            if (frame.opcode == WsOpcode::Text || frame.opcode == WsOpcode::Binary) {
+                if (session->ws_callbacks.on_message) {
+                    try {
+                        session->ws_callbacks.on_message(
+                            *session->ws_session,
+                            string_view(frame.payload),
+                            frame.opcode == WsOpcode::Binary
+                        );
+                    } catch (const std::exception& ex) {
+                        if (session->ws_callbacks.on_error) {
+                            session->ws_callbacks.on_error(*session->ws_session, ex.what());
+                        }
+                    } catch (...) {
+                    }
+                }
+            } else if (frame.opcode == WsOpcode::Ping) {
+                session->ws_session->send_pong(string_view(frame.payload));
+            } else if (frame.opcode == WsOpcode::Close) {
+                std::uint16_t code = 1000u;
+                string_view reason;
+                if (frame.payload.size() >= 2u) {
+                    code = static_cast<std::uint16_t>(
+                        (static_cast<std::uint16_t>(static_cast<std::uint8_t>(frame.payload[0])) << 8u) |
+                        static_cast<std::uint16_t>(static_cast<std::uint8_t>(frame.payload[1]))
+                    );
+                    if (frame.payload.size() > 2u) {
+                        reason = string_view(frame.payload).substr(2u);
+                    }
+                }
+                if (session->ws_callbacks.on_close) {
+                    session->ws_callbacks.on_close(*session->ws_session, code, reason);
+                }
+                session->ws_session->close(code, reason);
+                return false;
+            }
+        }
+        return false;
+    }
+
     // Iterative read processor returning true if the session should keep reading.
     // 迭代式讀取處理器；若連線應繼續讀取則回傳 true。
     auto process_read_bytes(const std::shared_ptr<ConnectionSession>& session, const char* data, const std::size_t len) noexcept -> bool {
+        if (session->is_websocket) {
+            return process_ws_bytes(session, data, len);
+        }
         session->touch();
         session->rx_buffer.append(data, len);
 
@@ -4153,6 +4931,14 @@ private:
                     session->chunked_decoder.reset();
 
                     handle_http_request(session, full_request, keep);
+                    if (session->is_websocket) {
+                        if (!session->rx_buffer.empty()) {
+                            std::string leftover = std::move(session->rx_buffer);
+                            session->rx_buffer.clear();
+                            return process_ws_bytes(session, leftover.data(), leftover.size());
+                        }
+                        return true;
+                    }
                     if (!keep) {
                         should_disconnect = true;
                         break;
@@ -4177,6 +4963,14 @@ private:
                     session->header_length = 0;
 
                     handle_http_request(session, full_request, keep);
+                    if (session->is_websocket) {
+                        if (!session->rx_buffer.empty()) {
+                            std::string leftover = std::move(session->rx_buffer);
+                            session->rx_buffer.clear();
+                            return process_ws_bytes(session, leftover.data(), leftover.size());
+                        }
+                        return true;
+                    }
                     if (!keep) {
                         should_disconnect = true;
                         break;
@@ -4529,6 +5323,13 @@ private:
                         while (true) {
                             const ssize_t bytes_read = ::recv(fd, buf, sizeof(buf), 0);
                             if (bytes_read > 0) {
+                                if (session->is_websocket) {
+                                    if (!process_ws_bytes(session, buf, static_cast<std::size_t>(bytes_read))) {
+                                        client_closed = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 session->rx_buffer.append(buf, bytes_read);
                             } else if (bytes_read == 0) {
                                 client_closed = true;
@@ -4546,6 +5347,9 @@ private:
 
                         if (client_closed) {
                             remove_session(fd);
+                            return;
+                        }
+                        if (session->is_websocket) {
                             return;
                         }
 
@@ -4957,6 +5761,100 @@ private:
         }
 
         if (proceed) {
+            // Check SSE streaming endpoint.
+            // 檢查是否為 SSE 串流端點。
+            if (req.method == Method::GET) {
+                const auto sse_it = m_sse_handlers.find(req.path);
+                if (sse_it != m_sse_handlers.end() && m_pool) {
+                    Response sse_hdr;
+                    sse_hdr.status = 200;
+                    sse_hdr.set_chunked(true);
+                    sse_hdr.set_header("Content-Type", "text/event-stream; charset=utf-8");
+                    sse_hdr.set_header("Cache-Control", "no-cache");
+                    sse_hdr.set_header("X-Accel-Buffering", "no");
+                    send_raw_bytes(session, sse_hdr.serialize_headers(), false);
+
+                    SseHandler fn = sse_it->second;
+                    std::weak_ptr<ConnectionSession> weak_sess(session);
+                    const socket_t sock_id = session->socket;
+                    const bool queued = m_pool->enqueue([this, weak_sess, sock_id, req, fn]() {
+                        SseWriter writer(
+                            [this, weak_sess](std::string frame) -> bool {
+                                auto s = weak_sess.lock();
+                                if (!s) return false;
+                                return send_raw_bytes(s, std::move(frame), false);
+                            },
+                            [weak_sess]() -> bool {
+                                auto s = weak_sess.lock();
+                                return s && !s->closed.load(std::memory_order_acquire);
+                            },
+                            [this, sock_id]() {
+                                (void)sock_id;
+                            }
+                        );
+                        try {
+                            fn(req, writer);
+                        } catch (...) {
+                        }
+                        writer.close();
+                    });
+                    if (!queued) {
+                        send_error_response(session, 503, "Service Unavailable", true);
+                    }
+                    return;
+                }
+
+                // Check RFC 6455 WebSocket upgrade endpoint.
+                // 檢查是否為 RFC 6455 WebSocket 升級端點。
+                const auto ws_it = m_ws_handlers.find(req.path);
+                if (ws_it != m_ws_handlers.end()) {
+                    const auto upgrade_opt = req.get_header_view("Upgrade");
+                    const auto key_opt = req.get_header_view("Sec-WebSocket-Key");
+                    if (!upgrade_opt.has_value() || !CaseInsensitiveCompare{}(*upgrade_opt, "websocket") || !key_opt.has_value()) {
+                        send_error_response(session, 400, "Invalid WebSocket Upgrade Request", true);
+                        return;
+                    }
+
+                    const std::string accept_val = detail::compute_websocket_accept(*key_opt);
+                    std::string upgrade_resp =
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        "Sec-WebSocket-Accept: " + accept_val + "\r\n\r\n";
+
+                    session->is_websocket = true;
+                    session->ws_decoder.reset();
+                    session->ws_callbacks = ws_it->second;
+                    std::weak_ptr<ConnectionSession> weak_sess(session);
+                    const socket_t sock_id = session->socket;
+                    session->ws_session = std::make_shared<WebSocketSession>(
+                        [this, weak_sess](std::string frame) -> bool {
+                            auto s = weak_sess.lock();
+                            if (!s) return false;
+                            return send_raw_bytes(s, std::move(frame), false);
+                        },
+                        [weak_sess]() -> bool {
+                            auto s = weak_sess.lock();
+                            return s && !s->closed.load(std::memory_order_acquire);
+                        },
+                        [this, weak_sess, sock_id]() {
+                            if (auto s = weak_sess.lock()) {
+                                send_raw_bytes(s, "", true);
+                            } else {
+                                remove_session(sock_id);
+                            }
+                        },
+                        session->remote_ip
+                    );
+
+                    send_raw_bytes(session, std::move(upgrade_resp), false);
+                    if (session->ws_callbacks.on_open) {
+                        session->ws_callbacks.on_open(*session->ws_session);
+                    }
+                    return;
+                }
+            }
+
             HandlerFunc handler;
             std::unordered_map<std::string, std::string> path_params;
             // Allow HEAD requests to transparently reuse GET handlers (body suppressed on wire).

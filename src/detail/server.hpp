@@ -34,6 +34,8 @@ private:
     ServerLimits m_limits{};
     Router m_router;
     std::vector<MiddlewareFunc> m_middlewares;
+    std::unordered_map<std::string, SseHandler> m_sse_handlers{};
+    std::unordered_map<std::string, WebSocketCallbacks> m_ws_handlers{};
     std::unique_ptr<ThreadPool> m_pool;
     std::thread m_accept_thread;
     std::thread m_watchdog_thread;
@@ -144,6 +146,29 @@ public:
             throw std::invalid_argument("Middleware cannot be empty");
         }
         m_middlewares.push_back(std::move(mw));
+    }
+
+    /// <summary>
+    /// Registers a Server-Sent Events (SSE) streaming endpoint executed on the worker ThreadPool.
+    /// 註冊伺服器推送事件（SSE）串流端點，於背景 ThreadPool 執行以避免阻塞 IOCP 執行緒。
+    /// </summary>
+    auto Sse(std::string path, SseHandler handler) -> Server& {
+        if (!handler) {
+            throw std::invalid_argument("SSE handler cannot be empty");
+        }
+        m_sse_handlers[path] = std::move(handler);
+        m_router.add_route(Method::GET, std::move(path), "Server-Sent Events Stream");
+        return *this;
+    }
+
+    /// <summary>
+    /// Registers an RFC 6455 WebSocket endpoint handling Upgrade handshake and framed messaging.
+    /// 註冊 RFC 6455 WebSocket 端點，自動處理交握升級與訊框訊息派發。
+    /// </summary>
+    auto Ws(std::string path, WebSocketCallbacks callbacks) -> Server& {
+        m_ws_handlers[path] = std::move(callbacks);
+        m_router.add_route(Method::GET, std::move(path), "WebSocket Endpoint");
+        return *this;
     }
 
     bool listen(const std::string& host, const uint16_t port) {
@@ -624,9 +649,105 @@ private:
         post_read_loop(session);
     }
 
+    auto send_raw_bytes(const std::shared_ptr<ConnectionSession>& session, std::string bytes, const bool close_after = false) noexcept -> bool {
+        if (!session || session->closed.load(std::memory_order_acquire)) return false;
+        session->touch();
+#if defined(HTTPLIB23_PLATFORM_WINDOWS)
+        WriteChunk chunk;
+        chunk.header = std::move(bytes);
+        chunk.close_after = close_after;
+        enqueue_write(session, std::move(chunk));
+        return true;
+#else
+        std::size_t total = 0;
+        while (total < bytes.size()) {
+            const ssize_t n = ::send(session->socket, bytes.data() + total, bytes.size() - total, 0);
+            if (n <= 0) return false;
+            total += static_cast<std::size_t>(n);
+        }
+        if (close_after) {
+            ::shutdown(session->socket, SHUT_WR);
+            remove_session(session->socket);
+        }
+        return true;
+#endif
+    }
+
+    auto process_ws_bytes(const std::shared_ptr<ConnectionSession>& session, const char* data, const std::size_t len) noexcept -> bool {
+        session->touch();
+        session->ws_decoder.append(string_view(data, len));
+
+        while (!session->closed.load(std::memory_order_acquire)) {
+            WsFrame frame{};
+            const auto res = session->ws_decoder.next_frame(frame, m_limits.max_body_size);
+            if (res == WsFrameDecoder::Result::NeedMore) {
+                return true;
+            }
+            if (res == WsFrameDecoder::Result::PayloadTooLarge) {
+                if (session->ws_session) {
+                    if (session->ws_callbacks.on_error) {
+                        session->ws_callbacks.on_error(*session->ws_session, "WebSocket payload too large");
+                    }
+                    session->ws_session->close(1009u, "Message too big");
+                }
+                return false;
+            }
+            if (res == WsFrameDecoder::Result::ProtocolError) {
+                if (session->ws_session) {
+                    if (session->ws_callbacks.on_error) {
+                        session->ws_callbacks.on_error(*session->ws_session, "WebSocket protocol error");
+                    }
+                    session->ws_session->close(1002u, "Protocol error");
+                }
+                return false;
+            }
+
+            if (!session->ws_session) return false;
+            if (frame.opcode == WsOpcode::Text || frame.opcode == WsOpcode::Binary) {
+                if (session->ws_callbacks.on_message) {
+                    try {
+                        session->ws_callbacks.on_message(
+                            *session->ws_session,
+                            string_view(frame.payload),
+                            frame.opcode == WsOpcode::Binary
+                        );
+                    } catch (const std::exception& ex) {
+                        if (session->ws_callbacks.on_error) {
+                            session->ws_callbacks.on_error(*session->ws_session, ex.what());
+                        }
+                    } catch (...) {
+                    }
+                }
+            } else if (frame.opcode == WsOpcode::Ping) {
+                session->ws_session->send_pong(string_view(frame.payload));
+            } else if (frame.opcode == WsOpcode::Close) {
+                std::uint16_t code = 1000u;
+                string_view reason;
+                if (frame.payload.size() >= 2u) {
+                    code = static_cast<std::uint16_t>(
+                        (static_cast<std::uint16_t>(static_cast<std::uint8_t>(frame.payload[0])) << 8u) |
+                        static_cast<std::uint16_t>(static_cast<std::uint8_t>(frame.payload[1]))
+                    );
+                    if (frame.payload.size() > 2u) {
+                        reason = string_view(frame.payload).substr(2u);
+                    }
+                }
+                if (session->ws_callbacks.on_close) {
+                    session->ws_callbacks.on_close(*session->ws_session, code, reason);
+                }
+                session->ws_session->close(code, reason);
+                return false;
+            }
+        }
+        return false;
+    }
+
     // Iterative read processor returning true if the session should keep reading.
     // 迭代式讀取處理器；若連線應繼續讀取則回傳 true。
     auto process_read_bytes(const std::shared_ptr<ConnectionSession>& session, const char* data, const std::size_t len) noexcept -> bool {
+        if (session->is_websocket) {
+            return process_ws_bytes(session, data, len);
+        }
         session->touch();
         session->rx_buffer.append(data, len);
 
@@ -707,6 +828,14 @@ private:
                     session->chunked_decoder.reset();
 
                     handle_http_request(session, full_request, keep);
+                    if (session->is_websocket) {
+                        if (!session->rx_buffer.empty()) {
+                            std::string leftover = std::move(session->rx_buffer);
+                            session->rx_buffer.clear();
+                            return process_ws_bytes(session, leftover.data(), leftover.size());
+                        }
+                        return true;
+                    }
                     if (!keep) {
                         should_disconnect = true;
                         break;
@@ -731,6 +860,14 @@ private:
                     session->header_length = 0;
 
                     handle_http_request(session, full_request, keep);
+                    if (session->is_websocket) {
+                        if (!session->rx_buffer.empty()) {
+                            std::string leftover = std::move(session->rx_buffer);
+                            session->rx_buffer.clear();
+                            return process_ws_bytes(session, leftover.data(), leftover.size());
+                        }
+                        return true;
+                    }
                     if (!keep) {
                         should_disconnect = true;
                         break;
@@ -1083,6 +1220,13 @@ private:
                         while (true) {
                             const ssize_t bytes_read = ::recv(fd, buf, sizeof(buf), 0);
                             if (bytes_read > 0) {
+                                if (session->is_websocket) {
+                                    if (!process_ws_bytes(session, buf, static_cast<std::size_t>(bytes_read))) {
+                                        client_closed = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 session->rx_buffer.append(buf, bytes_read);
                             } else if (bytes_read == 0) {
                                 client_closed = true;
@@ -1100,6 +1244,9 @@ private:
 
                         if (client_closed) {
                             remove_session(fd);
+                            return;
+                        }
+                        if (session->is_websocket) {
                             return;
                         }
 
@@ -1511,6 +1658,100 @@ private:
         }
 
         if (proceed) {
+            // Check SSE streaming endpoint.
+            // 檢查是否為 SSE 串流端點。
+            if (req.method == Method::GET) {
+                const auto sse_it = m_sse_handlers.find(req.path);
+                if (sse_it != m_sse_handlers.end() && m_pool) {
+                    Response sse_hdr;
+                    sse_hdr.status = 200;
+                    sse_hdr.set_chunked(true);
+                    sse_hdr.set_header("Content-Type", "text/event-stream; charset=utf-8");
+                    sse_hdr.set_header("Cache-Control", "no-cache");
+                    sse_hdr.set_header("X-Accel-Buffering", "no");
+                    send_raw_bytes(session, sse_hdr.serialize_headers(), false);
+
+                    SseHandler fn = sse_it->second;
+                    std::weak_ptr<ConnectionSession> weak_sess(session);
+                    const socket_t sock_id = session->socket;
+                    const bool queued = m_pool->enqueue([this, weak_sess, sock_id, req, fn]() {
+                        SseWriter writer(
+                            [this, weak_sess](std::string frame) -> bool {
+                                auto s = weak_sess.lock();
+                                if (!s) return false;
+                                return send_raw_bytes(s, std::move(frame), false);
+                            },
+                            [weak_sess]() -> bool {
+                                auto s = weak_sess.lock();
+                                return s && !s->closed.load(std::memory_order_acquire);
+                            },
+                            [this, sock_id]() {
+                                (void)sock_id;
+                            }
+                        );
+                        try {
+                            fn(req, writer);
+                        } catch (...) {
+                        }
+                        writer.close();
+                    });
+                    if (!queued) {
+                        send_error_response(session, 503, "Service Unavailable", true);
+                    }
+                    return;
+                }
+
+                // Check RFC 6455 WebSocket upgrade endpoint.
+                // 檢查是否為 RFC 6455 WebSocket 升級端點。
+                const auto ws_it = m_ws_handlers.find(req.path);
+                if (ws_it != m_ws_handlers.end()) {
+                    const auto upgrade_opt = req.get_header_view("Upgrade");
+                    const auto key_opt = req.get_header_view("Sec-WebSocket-Key");
+                    if (!upgrade_opt.has_value() || !CaseInsensitiveCompare{}(*upgrade_opt, "websocket") || !key_opt.has_value()) {
+                        send_error_response(session, 400, "Invalid WebSocket Upgrade Request", true);
+                        return;
+                    }
+
+                    const std::string accept_val = detail::compute_websocket_accept(*key_opt);
+                    std::string upgrade_resp =
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        "Sec-WebSocket-Accept: " + accept_val + "\r\n\r\n";
+
+                    session->is_websocket = true;
+                    session->ws_decoder.reset();
+                    session->ws_callbacks = ws_it->second;
+                    std::weak_ptr<ConnectionSession> weak_sess(session);
+                    const socket_t sock_id = session->socket;
+                    session->ws_session = std::make_shared<WebSocketSession>(
+                        [this, weak_sess](std::string frame) -> bool {
+                            auto s = weak_sess.lock();
+                            if (!s) return false;
+                            return send_raw_bytes(s, std::move(frame), false);
+                        },
+                        [weak_sess]() -> bool {
+                            auto s = weak_sess.lock();
+                            return s && !s->closed.load(std::memory_order_acquire);
+                        },
+                        [this, weak_sess, sock_id]() {
+                            if (auto s = weak_sess.lock()) {
+                                send_raw_bytes(s, "", true);
+                            } else {
+                                remove_session(sock_id);
+                            }
+                        },
+                        session->remote_ip
+                    );
+
+                    send_raw_bytes(session, std::move(upgrade_resp), false);
+                    if (session->ws_callbacks.on_open) {
+                        session->ws_callbacks.on_open(*session->ws_session);
+                    }
+                    return;
+                }
+            }
+
             HandlerFunc handler;
             std::unordered_map<std::string, std::string> path_params;
             // Allow HEAD requests to transparently reuse GET handlers (body suppressed on wire).

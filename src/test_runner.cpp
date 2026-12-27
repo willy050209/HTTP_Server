@@ -1160,6 +1160,242 @@ void test_client_pool_and_ipv6() {
     }
 }
 
+static auto encode_masked_ws_frame(const httplib23::WsOpcode opcode, const httplib23::string_view payload) -> std::string {
+    std::string out;
+    out.push_back(static_cast<char>(0x80u | static_cast<std::uint8_t>(opcode)));
+    const std::size_t len = payload.size();
+    if (len <= 125u) {
+        out.push_back(static_cast<char>(0x80u | static_cast<std::uint8_t>(len)));
+    } else {
+        out.push_back(static_cast<char>(0x80u | 126u));
+        out.push_back(static_cast<char>((len >> 8u) & 0xFFu));
+        out.push_back(static_cast<char>(len & 0xFFu));
+    }
+    const std::uint8_t mask[4]{0x12u, 0x34u, 0x56u, 0x78u};
+    for (std::size_t i = 0; i < 4u; ++i) out.push_back(static_cast<char>(mask[i]));
+    for (std::size_t i = 0; i < len; ++i) {
+        out.push_back(static_cast<char>(static_cast<std::uint8_t>(payload[i]) ^ mask[i & 3u]));
+    }
+    return out;
+}
+
+/// <summary>
+/// P2 Part 3 測試: SHA-1/RFC 6455、SSE 串流、WebSocket 完整交握/Ping-Pong/Close 與內建 Middleware。
+/// </summary>
+void test_streaming_and_middlewares() {
+    std::println("[TEST] Running SSE, WebSocket (RFC 6455) & Middleware Tests...");
+
+    // 1. Exact RFC 6455 Section 1.3 handshake vector
+    assert(httplib23::detail::compute_websocket_accept("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+
+    // Create temp static dir/file
+    const std::string static_dir = "build/httplib23_static_test";
+#if defined(HTTPLIB23_PLATFORM_WINDOWS)
+    ::CreateDirectoryA(static_dir.c_str(), NULL);
+#endif
+    const std::string index_path = static_dir + "/hello.txt";
+    const std::string static_body = "0123456789ABCDEF";
+    {
+        std::ofstream ofs(index_path, std::ios::binary | std::ios::trunc);
+        assert(ofs.is_open());
+        ofs.write(static_body.data(), static_cast<std::streamsize>(static_body.size()));
+    }
+
+    httplib23::Server server;
+    server.enable_docs(false);
+
+    // CORS middleware
+    httplib23::CorsOptions cors;
+    cors.allow_origin = "https://example.com";
+    cors.allow_credentials = true;
+    server.Use(httplib23::make_cors_middleware(cors));
+
+    // Static files middleware
+    httplib23::StaticFilesOptions sfo;
+    sfo.url_prefix = "/static";
+    sfo.root_dir = static_dir;
+    server.Use(httplib23::make_static_files_middleware(sfo));
+
+    // Rate limiter on a scoped header key so other tests are unaffected
+    httplib23::RateLimitOptions rlo;
+    rlo.requests_per_second = 0.0;
+    rlo.burst = 2.0;
+    rlo.key_header = "X-Rate-Key";
+    auto rl_mw = httplib23::make_rate_limiter_middleware(rlo);
+    server.Use([rl_mw](httplib23::Request& req, httplib23::Response& res) -> bool {
+        if (req.path == "/limited") return rl_mw(req, res);
+        return true;
+    });
+
+    server.Get("/limited").handle([](const httplib23::Request&, httplib23::Response& res) {
+        res.set_content("ok", "text/plain");
+    });
+
+    // SSE endpoint sending 3 events
+    server.Sse("/events", [](const httplib23::Request&, httplib23::SseWriter& sse) {
+        sse.send_event("first", "msg", "1");
+        sse.send_event("line1\nline2", "msg", "2");
+        sse.send_event("done", "end", "3");
+    });
+
+    // WebSocket echo endpoint
+    std::atomic<bool> ws_opened{false};
+    std::atomic<bool> ws_closed{false};
+    httplib23::WebSocketCallbacks wscb;
+    wscb.on_open = [&ws_opened](httplib23::WebSocketSession&) {
+        ws_opened.store(true, std::memory_order_release);
+    };
+    wscb.on_message = [](httplib23::WebSocketSession& ws, httplib23::string_view payload, bool is_binary) {
+        if (is_binary) ws.send_binary(payload);
+        else ws.send_text(payload);
+    };
+    wscb.on_close = [&ws_closed](httplib23::WebSocketSession&, std::uint16_t, httplib23::string_view) {
+        ws_closed.store(true, std::memory_order_release);
+    };
+    server.Ws("/ws", wscb);
+
+    const std::uint16_t port = 18090;
+    assert(server.listen("127.0.0.1", port) == true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    // 2. SSE end-to-end (Client decodes chunked stream)
+    {
+        httplib23::Client client("127.0.0.1", port);
+        const auto res = client.Get("/events");
+        assert(res.has_value() && res->status == 200);
+        assert(res->body.find("event: msg\ndata: first\n\n") != std::string::npos);
+        assert(res->body.find("data: line1\ndata: line2\n\n") != std::string::npos);
+        assert(res->body.find("event: end\ndata: done\n\n") != std::string::npos);
+    }
+
+    // 3. CORS preflight & response header
+    {
+        httplib23::HeaderMap hdrs;
+        hdrs["Origin"] = "https://example.com";
+        hdrs["Access-Control-Request-Method"] = "POST";
+        httplib23::Client client("127.0.0.1", port);
+        const auto opt_res = client.Options("/limited", hdrs);
+        assert(opt_res.has_value() && opt_res->status == 204);
+        assert(opt_res->get_header("Access-Control-Allow-Origin").value() == "https://example.com");
+        assert(opt_res->get_header("Access-Control-Allow-Credentials").value() == "true");
+    }
+
+    // 4. Token-bucket rate limiter (burst=2 -> 3rd gets 429)
+    {
+        httplib23::Client client("127.0.0.1", port);
+        httplib23::HeaderMap hdrs;
+        hdrs["X-Rate-Key"] = "client-a";
+        assert(client.Get("/limited", hdrs)->status == 200);
+        assert(client.Get("/limited", hdrs)->status == 200);
+        const auto r3 = client.Get("/limited", hdrs);
+        assert(r3.has_value() && r3->status == 429);
+        assert(r3->get_header("Retry-After").has_value());
+    }
+
+    // 5. Static files (200, Range 206, 416, HEAD, path traversal 403)
+    {
+        httplib23::Client client("127.0.0.1", port);
+        const auto rs = client.Get("/static/hello.txt");
+        assert(rs.has_value() && rs->status == 200 && rs->body == static_body);
+
+        httplib23::HeaderMap rh;
+        rh["Range"] = "bytes=2-5";
+        const auto r206 = client.Get("/static/hello.txt", rh);
+        assert(r206.has_value() && r206->status == 206 && r206->body == "2345");
+
+        const auto rhead = client.Head("/static/hello.txt");
+        assert(rhead.has_value() && rhead->status == 200 && rhead->body.empty());
+
+        const std::string trav = raw_http_exchange(port,
+            "GET /static/%2e%2e/README.md HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        assert(trav.find("403 Forbidden") != std::string::npos);
+    }
+
+    // 6. WebSocket RFC 6455 handshake + Text echo + Binary echo + Ping/Pong + Close
+    {
+        const socket_t sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        assert(sock != invalid_socket);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        assert(::connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != socket_error_val);
+
+        const char hs[] =
+            "GET /ws HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n";
+        ::send(sock, hs, static_cast<int>(sizeof(hs) - 1), 0);
+
+        std::string hs_buf;
+        char tmp[1024];
+        while (hs_buf.find("\r\n\r\n") == std::string::npos) {
+            const ssize_t n = ::recv(sock, tmp, static_cast<int>(sizeof(tmp)), 0);
+            assert(n > 0);
+            hs_buf.append(tmp, static_cast<std::size_t>(n));
+        }
+        assert(hs_buf.find("101 Switching Protocols") != std::string::npos);
+        assert(hs_buf.find("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") != std::string::npos);
+
+        httplib23::WsFrameDecoder dec;
+        const std::size_t sep = hs_buf.find("\r\n\r\n");
+        if (sep + 4 < hs_buf.size()) dec.append(httplib23::string_view(hs_buf).substr(sep + 4));
+
+        auto read_next_frame = [&](httplib23::WsFrame& frame) {
+            while (true) {
+                const auto dr = dec.next_frame(frame, 65536);
+                if (dr == httplib23::WsFrameDecoder::Result::FrameReady) return;
+                assert(dr == httplib23::WsFrameDecoder::Result::NeedMore);
+                const ssize_t n = ::recv(sock, tmp, static_cast<int>(sizeof(tmp)), 0);
+                assert(n > 0);
+                dec.append(httplib23::string_view(tmp, static_cast<std::size_t>(n)));
+            }
+        };
+
+        // Text echo
+        const std::string tframe = encode_masked_ws_frame(httplib23::WsOpcode::Text, "hello ws!");
+        ::send(sock, tframe.data(), static_cast<int>(tframe.size()), 0);
+        httplib23::WsFrame f_out;
+        read_next_frame(f_out);
+        assert(f_out.opcode == httplib23::WsOpcode::Text && f_out.payload == "hello ws!");
+
+        // Binary echo
+        const std::string bin_data("\x00\x01\x02\xFE\xFF", 5);
+        const std::string bframe = encode_masked_ws_frame(httplib23::WsOpcode::Binary, bin_data);
+        ::send(sock, bframe.data(), static_cast<int>(bframe.size()), 0);
+        read_next_frame(f_out);
+        assert(f_out.opcode == httplib23::WsOpcode::Binary && f_out.payload == bin_data);
+
+        // Ping -> auto Pong
+        const std::string pframe = encode_masked_ws_frame(httplib23::WsOpcode::Ping, "hb");
+        ::send(sock, pframe.data(), static_cast<int>(pframe.size()), 0);
+        read_next_frame(f_out);
+        assert(f_out.opcode == httplib23::WsOpcode::Pong && f_out.payload == "hb");
+
+        // Close handshake
+        const std::string cpayload("\x03\xE8", 2); // 1000
+        const std::string cframe = encode_masked_ws_frame(httplib23::WsOpcode::Close, cpayload);
+        ::send(sock, cframe.data(), static_cast<int>(cframe.size()), 0);
+        read_next_frame(f_out);
+        assert(f_out.opcode == httplib23::WsOpcode::Close);
+        close_socket(sock);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        assert(ws_opened.load(std::memory_order_acquire) == true);
+        assert(ws_closed.load(std::memory_order_acquire) == true);
+    }
+
+    server.stop();
+    std::remove(index_path.c_str());
+#if defined(HTTPLIB23_PLATFORM_WINDOWS)
+    ::RemoveDirectoryA(static_dir.c_str());
+#endif
+    std::println("  -> SSE, WebSocket (RFC 6455) & Middleware tests passed!");
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::cout << std::unitbuf;
@@ -1179,6 +1415,7 @@ int main() {
     test_security_and_resilience();
     test_http11_semantics();
     test_client_pool_and_ipv6();
+    test_streaming_and_middlewares();
 
     std::println("\n[ALL TESTS PASSED SUCCESSFULLY!]\n");
 

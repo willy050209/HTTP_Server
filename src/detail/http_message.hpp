@@ -134,6 +134,22 @@ struct Response {
         headers[std::move(key)] = std::move(value);
     }
 
+    COMPAT_NODISCARD auto get_header_view(const string_view key) const noexcept -> optional<string_view> {
+#if defined(HTTPLIB23_CPP20)
+        const auto it = headers.find(key);
+#else
+        const auto it = headers.find(std::string(key));
+#endif
+        if (it != headers.end()) return string_view(it->second);
+        return nullopt;
+    }
+
+    COMPAT_NODISCARD auto get_header(const string_view key) const noexcept -> optional<std::string> {
+        const auto view = get_header_view(key);
+        if (view.has_value()) return std::string(*view);
+        return nullopt;
+    }
+
     void set_redirect(const string_view location, const int32_t redirect_status = 302) {
         if (detail::contains_crlf(location)) {
             throw std::invalid_argument("CRLF injection detected in Redirect Location");

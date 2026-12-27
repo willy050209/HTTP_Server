@@ -742,6 +742,133 @@ COMPAT_NODISCARD inline auto parse_byte_range(
     return br;
 }
 
+/// <summary>
+/// Pure zero-dependency RFC 3174 SHA-1 digest used for RFC 6455 WebSocket handshake.
+/// 零相依純 C++ RFC 3174 SHA-1 雜湊實作（供 RFC 6455 WebSocket 交握使用）。
+/// </summary>
+COMPAT_NODISCARD inline auto sha1_digest(const string_view input) -> std::string {
+    auto rotl32 = [](const std::uint32_t v, const std::uint32_t bits) noexcept -> std::uint32_t {
+        return (v << bits) | (v >> (32u - bits));
+    };
+
+    std::uint32_t h0 = 0x67452301u;
+    std::uint32_t h1 = 0xEFCDAB89u;
+    std::uint32_t h2 = 0x98BADCFEu;
+    std::uint32_t h3 = 0x10325476u;
+    std::uint32_t h4 = 0xC3D2E1F0u;
+
+    std::vector<std::uint8_t> msg(input.size());
+    if (!input.empty()) {
+        std::memcpy(msg.data(), input.data(), input.size());
+    }
+    const std::uint64_t bit_len = static_cast<std::uint64_t>(msg.size()) * 8ULL;
+    msg.push_back(0x80u);
+    while ((msg.size() % 64u) != 56u) {
+        msg.push_back(0x00u);
+    }
+    for (std::int32_t shift = 56; shift >= 0; shift -= 8) {
+        msg.push_back(static_cast<std::uint8_t>((bit_len >> shift) & 0xFFu));
+    }
+
+    for (std::size_t off = 0; off < msg.size(); off += 64u) {
+        std::uint32_t w[80]{};
+        for (std::size_t i = 0; i < 16u; ++i) {
+            w[i] = (static_cast<std::uint32_t>(msg[off + i * 4u]) << 24u) |
+                   (static_cast<std::uint32_t>(msg[off + i * 4u + 1u]) << 16u) |
+                   (static_cast<std::uint32_t>(msg[off + i * 4u + 2u]) << 8u) |
+                   static_cast<std::uint32_t>(msg[off + i * 4u + 3u]);
+        }
+        for (std::size_t i = 16u; i < 80u; ++i) {
+            w[i] = rotl32(w[i - 3u] ^ w[i - 8u] ^ w[i - 14u] ^ w[i - 16u], 1u);
+        }
+
+        std::uint32_t a = h0, b = h1, c = h2, d = h3, e = h4;
+        for (std::size_t i = 0; i < 80u; ++i) {
+            std::uint32_t f = 0;
+            std::uint32_t k = 0;
+            if (i < 20u) {
+                f = (b & c) | ((~b) & d);
+                k = 0x5A827999u;
+            } else if (i < 40u) {
+                f = b ^ c ^ d;
+                k = 0x6ED9EBA1u;
+            } else if (i < 60u) {
+                f = (b & c) | (b & d) | (c & d);
+                k = 0x8F1BBCDCu;
+            } else {
+                f = b ^ c ^ d;
+                k = 0xCA62C1D6u;
+            }
+            const std::uint32_t temp = rotl32(a, 5u) + f + e + k + w[i];
+            e = d;
+            d = c;
+            c = rotl32(b, 30u);
+            b = a;
+            a = temp;
+        }
+
+        h0 += a;
+        h1 += b;
+        h2 += c;
+        h3 += d;
+        h4 += e;
+    }
+
+    const std::uint32_t hs[5]{h0, h1, h2, h3, h4};
+    std::string digest(20u, '\0');
+    for (std::size_t i = 0; i < 5u; ++i) {
+        digest[i * 4u]      = static_cast<char>((hs[i] >> 24u) & 0xFFu);
+        digest[i * 4u + 1u] = static_cast<char>((hs[i] >> 16u) & 0xFFu);
+        digest[i * 4u + 2u] = static_cast<char>((hs[i] >> 8u) & 0xFFu);
+        digest[i * 4u + 3u] = static_cast<char>(hs[i] & 0xFFu);
+    }
+    return digest;
+}
+
+/// <summary>
+/// Encodes raw bytes to Base64 (RFC 4648).
+/// 將原始位元組編碼為 Base64（RFC 4648）。
+/// </summary>
+COMPAT_NODISCARD inline auto base64_encode(const string_view input) -> std::string {
+    static constexpr char TABLE[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((input.size() + 2u) / 3u) * 4u);
+
+    std::size_t i = 0;
+    while (i + 2u < input.size()) {
+        const std::uint32_t triple =
+            (static_cast<std::uint32_t>(static_cast<std::uint8_t>(input[i])) << 16u) |
+            (static_cast<std::uint32_t>(static_cast<std::uint8_t>(input[i + 1u])) << 8u) |
+            static_cast<std::uint32_t>(static_cast<std::uint8_t>(input[i + 2u]));
+        out.push_back(TABLE[(triple >> 18u) & 0x3Fu]);
+        out.push_back(TABLE[(triple >> 12u) & 0x3Fu]);
+        out.push_back(TABLE[(triple >> 6u) & 0x3Fu]);
+        out.push_back(TABLE[triple & 0x3Fu]);
+        i += 3u;
+    }
+
+    if (i < input.size()) {
+        const std::uint32_t b0 = static_cast<std::uint8_t>(input[i]);
+        const std::uint32_t b1 = (i + 1u < input.size()) ? static_cast<std::uint8_t>(input[i + 1u]) : 0u;
+        const std::uint32_t triple = (b0 << 16u) | (b1 << 8u);
+        out.push_back(TABLE[(triple >> 18u) & 0x3Fu]);
+        out.push_back(TABLE[(triple >> 12u) & 0x3Fu]);
+        out.push_back((i + 1u < input.size()) ? TABLE[(triple >> 6u) & 0x3Fu] : '=');
+        out.push_back('=');
+    }
+    return out;
+}
+
+/// <summary>
+/// Computes the RFC 6455 Sec-WebSocket-Accept header value from Sec-WebSocket-Key.
+/// 由 Sec-WebSocket-Key 計算 RFC 6455 Sec-WebSocket-Accept 回應標頭值。
+/// </summary>
+COMPAT_NODISCARD inline auto compute_websocket_accept(const string_view client_key) -> std::string {
+    std::string combined(trim(client_key));
+    combined += "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    return base64_encode(sha1_digest(combined));
+}
+
 } // namespace detail
 
 } // namespace httplib23
