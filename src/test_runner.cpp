@@ -108,8 +108,8 @@ void test_logger() {
     httplib23::log_warn("Warning event {}", "TestWarn");
     httplib23::log_error("Error event code {}", 500);
 
-    // 等待背景 Logger 執行緒處理佇列
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // 確定性 flush 雙緩衝批次佇列
+    httplib23::Logger::instance().flush();
 
     {
         std::lock_guard<std::mutex> lock(log_mutex);
@@ -123,11 +123,22 @@ void test_logger() {
     // 測試 LogLevel::OFF
     httplib23::Logger::instance().set_level(httplib23::LogLevel::OFF);
     httplib23::log_error("This error message should be completely ignored when OFF");
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    httplib23::Logger::instance().flush();
 
     {
         std::lock_guard<std::mutex> lock(log_mutex);
         assert(received_logs.size() == 3);
+    }
+
+    // 測試高頻批次寫入與 timestamp 快取
+    httplib23::Logger::instance().set_level(httplib23::LogLevel::INFO);
+    for (std::int32_t i = 0; i < 500; ++i) {
+        httplib23::log_info("Batch log {}", i);
+    }
+    httplib23::Logger::instance().flush();
+    {
+        std::lock_guard<std::mutex> lock(log_mutex);
+        assert(received_logs.size() == 503);
     }
 
     // 恢復預設 Sink 與 INFO 層級

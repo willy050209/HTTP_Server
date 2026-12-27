@@ -39,63 +39,82 @@ public:
     using LogCallback = std::function<void(LogLevel level, string_view msg)>;
 
 private:
+    struct LogEntry {
+        LogLevel level{LogLevel::INFO};
+        std::string message{};
+    };
+
     std::atomic<LogLevel> m_level{LogLevel::INFO};
-    LogCallback m_custom_sink = nullptr;
-    std::queue<std::pair<LogLevel, std::string>> m_log_queue;
-    std::mutex m_mutex;
-    std::condition_variable m_cv;
-    std::thread m_bg_thread;
+    LogCallback m_custom_sink{nullptr};
+    // Double-buffered log queues: producers append to m_front_buffer while consumer swaps & drains m_back_buffer.
+    // 雙緩衝日誌佇列：生產者寫入 m_front_buffer，背景執行緒 O(1) 交換至 m_back_buffer 整批輸出。
+    std::vector<LogEntry> m_front_buffer{};
+    std::vector<LogEntry> m_back_buffer{};
+    std::mutex m_mutex{};
+    std::condition_variable m_cv{};
+    std::condition_variable m_flush_cv{};
+    std::uint64_t m_submitted_seq{0};
+    std::uint64_t m_flushed_seq{0};
+    std::thread m_bg_thread{};
     std::atomic<bool> m_running{true};
 
-    HTTPLIB23_NODISCARD static string_view extract_filename(const string_view path) noexcept {
-        const size_t pos = path.find_last_of("/\\");
+    COMPAT_NODISCARD static auto extract_filename(const string_view path) noexcept -> string_view {
+        const std::size_t pos = path.find_last_of("/\\");
         if (pos != string_view::npos) return path.substr(pos + 1);
         return path;
     }
 
-    HTTPLIB23_NODISCARD static std::string get_current_timestamp() noexcept {
-        auto now = std::chrono::system_clock::now();
-        std::time_t tt = std::chrono::system_clock::to_time_t(now);
-        std::tm tm_buf{};
+    // Lock-free thread-local per-second timestamp cache.
+    // 零鎖競爭之執行緒區域每秒時間戳快取。
+    COMPAT_NODISCARD static auto get_current_timestamp() noexcept -> string_view {
+        thread_local std::time_t cached_sec = -1;
+        thread_local char cached_buf[32]{};
+        thread_local std::size_t cached_len = 0;
+
+        const auto now = std::chrono::system_clock::now();
+        const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+        if (tt != cached_sec) {
+            std::tm tm_buf{};
 #if defined(_WIN32) || defined(_WIN64)
-        localtime_s(&tm_buf, &tt);
+            localtime_s(&tm_buf, &tt);
 #else
-        localtime_r(&tt, &tm_buf);
+            localtime_r(&tt, &tm_buf);
 #endif
-        char buf[64];
-        std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm_buf);
-        return std::string(buf);
+            cached_len = std::strftime(cached_buf, sizeof(cached_buf), "%Y-%m-%d %H:%M:%S", &tm_buf);
+            cached_sec = tt;
+        }
+        return string_view(cached_buf, cached_len);
     }
 
 public:
-    static Logger& instance() noexcept {
+    static auto instance() noexcept -> Logger& {
         static Logger log;
         return log;
     }
 
-    void set_level(const LogLevel level) noexcept {
+    auto set_level(const LogLevel level) noexcept -> void {
         m_level.store(level, std::memory_order_relaxed);
     }
 
-    HTTPLIB23_NODISCARD LogLevel get_level() const noexcept {
+    COMPAT_NODISCARD auto get_level() const noexcept -> LogLevel {
         return m_level.load(std::memory_order_relaxed);
     }
 
-    HTTPLIB23_NODISCARD bool is_enabled(const LogLevel level) const noexcept {
+    COMPAT_NODISCARD auto is_enabled(const LogLevel level) const noexcept -> bool {
         return level >= m_level.load(std::memory_order_relaxed);
     }
 
-    void set_sink(LogCallback callback) {
+    auto set_sink(LogCallback callback) -> void {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_custom_sink = std::move(callback);
     }
 
-    void log(const LogLevel level,
+    auto log(const LogLevel level,
              const source_location& loc,
-             const string_view msg) {
+             const string_view msg) -> void {
         if (!is_enabled(level)) return;
 
-        std::string timestamp = get_current_timestamp();
+        const string_view timestamp = get_current_timestamp();
         std::string final_log = compat::format("[{}] [{}] [{}:{}] {}\n",
             timestamp,
             level_to_string(level),
@@ -107,49 +126,83 @@ public:
         push_to_queue(level, std::move(final_log));
     }
 
-    void push_to_queue(const LogLevel level, std::string final_log) {
+    auto push_to_queue(const LogLevel level, std::string final_log) -> void {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            m_log_queue.emplace(level, std::move(final_log));
+            m_front_buffer.push_back(LogEntry{level, std::move(final_log)});
+            ++m_submitted_seq;
         }
         m_cv.notify_one();
     }
 
+    /// <summary>
+    /// Blocks until all log entries enqueued before this call have been written out.
+    /// 阻塞等待直到本次呼叫前所有已入隊之日誌項目皆完成輸出。
+    /// </summary>
+    auto flush() -> void {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        const std::uint64_t target = m_submitted_seq;
+        m_cv.notify_one();
+        m_flush_cv.wait(lock, [this, target]() {
+            return m_flushed_seq >= target || !m_running.load(std::memory_order_relaxed);
+        });
+    }
+
 private:
     Logger() {
+        m_front_buffer.reserve(256);
+        m_back_buffer.reserve(256);
         m_bg_thread = std::thread([this]() {
+            std::string batch_out;
+            batch_out.reserve(16u * 1024u);
+
             while (true) {
-                std::pair<LogLevel, std::string> log_item;
                 LogCallback current_sink = nullptr;
+                std::uint64_t batch_seq = 0;
                 {
                     std::unique_lock<std::mutex> lock(m_mutex);
                     m_cv.wait(lock, [this]() {
-                        return !m_running || !m_log_queue.empty();
+                        return !m_running.load(std::memory_order_relaxed) || !m_front_buffer.empty();
                     });
-                    if (!m_running && m_log_queue.empty()) break;
+                    if (!m_running.load(std::memory_order_relaxed) && m_front_buffer.empty()) break;
 
-                    log_item = std::move(m_log_queue.front());
-                    m_log_queue.pop();
+                    // O(1) double-buffer swap.
+                    m_front_buffer.swap(m_back_buffer);
+                    batch_seq = m_submitted_seq;
                     current_sink = m_custom_sink;
                 }
 
                 if (current_sink) {
-                    current_sink(log_item.first, log_item.second);
+                    for (const auto& entry : m_back_buffer) {
+                        current_sink(entry.level, entry.message);
+                    }
                 } else {
-#if HTTPLIB23_HAS_PRINT
-                    std::print("{}", log_item.second);
-                    std::fflush(stdout);
-#else
-                    std::cout << log_item.second << std::flush;
-#endif
+                    batch_out.clear();
+                    for (const auto& entry : m_back_buffer) {
+                        batch_out.append(entry.message.data(), entry.message.size());
+                    }
+                    if (!batch_out.empty()) {
+                        std::fwrite(batch_out.data(), 1, batch_out.size(), stdout);
+                        std::fflush(stdout);
+                    }
                 }
+                m_back_buffer.clear();
+
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (batch_seq > m_flushed_seq) {
+                        m_flushed_seq = batch_seq;
+                    }
+                }
+                m_flush_cv.notify_all();
             }
         });
     }
 
     ~Logger() {
-        m_running = false;
+        m_running.store(false, std::memory_order_relaxed);
         m_cv.notify_all();
+        m_flush_cv.notify_all();
         if (m_bg_thread.joinable()) {
             m_bg_thread.join();
         }
