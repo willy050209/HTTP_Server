@@ -1,6 +1,9 @@
 // filepath: src/test_runner.cpp
 #include "../include/httplib23.hpp"
 #include <iostream>
+#ifdef NDEBUG
+    #undef NDEBUG
+#endif
 #include <cassert>
 #include <thread>
 #include <vector>
@@ -918,7 +921,7 @@ void test_http11_semantics() {
     std::println("[TEST] Running HTTP/1.1 Semantics & TransmitFile Tests...");
 
     // Create temporary test file for TransmitFile & Range tests
-    const std::string tmp_path = "build/httplib23_range_test.bin";
+    const std::string tmp_path = "httplib23_range_test.bin";
     std::string file_data;
     file_data.reserve(4096);
     for (std::size_t i = 0; i < 4096; ++i) {
@@ -1189,7 +1192,7 @@ void test_streaming_and_middlewares() {
     assert(httplib23::detail::compute_websocket_accept("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
 
     // Create temp static dir/file
-    const std::string static_dir = "build/httplib23_static_test";
+    const std::string static_dir = "httplib23_static_test";
 #if defined(HTTPLIB23_PLATFORM_WINDOWS)
     ::CreateDirectoryA(static_dir.c_str(), NULL);
 #endif
