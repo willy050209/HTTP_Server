@@ -171,6 +171,66 @@ void test_router_matching() {
     const bool match3 = router.match(httplib23::Method::GET, "/nonexistent", handler, params);
     assert(match3 == false);
 
+    // Test Radix Tree prefix splitting, static-over-param priority, backtracking, and :param syntax
+    router.add_route(httplib23::Method::GET, "/", "Root").handler = [](const httplib23::Request&, httplib23::Response& res) {
+        res.set_content("root");
+    };
+    router.add_route(httplib23::Method::GET, "/users/me", "Current User").handler = [](const httplib23::Request&, httplib23::Response& res) {
+        res.set_content("me");
+    };
+    router.add_route(httplib23::Method::GET, "/users/{id}/profile", "User Profile").handler = [](const httplib23::Request&, httplib23::Response& res) {
+        res.set_content("profile");
+    };
+    router.add_route(httplib23::Method::GET, "/api/v1/users", "List Users").handler = [](const httplib23::Request&, httplib23::Response& res) {
+        res.set_content("list_users");
+    };
+    router.add_route(httplib23::Method::GET, "/api/v1", "API v1").handler = [](const httplib23::Request&, httplib23::Response& res) {
+        res.set_content("api_v1");
+    };
+    router.add_route(httplib23::Method::GET, "/files/:name", "Get File").handler = [](const httplib23::Request&, httplib23::Response& res) {
+        res.set_content("file");
+    };
+
+    // Root match
+    params.clear();
+    assert(router.match(httplib23::Method::GET, "/", handler, params) == true);
+    assert(params.empty());
+
+    // Static /users/me wins over /users/{id}
+    httplib23::Response tmp_res;
+    httplib23::Request tmp_req;
+    params.clear();
+    assert(router.match(httplib23::Method::GET, "/users/me", handler, params) == true);
+    assert(params.empty());
+    handler(tmp_req, tmp_res);
+    assert(tmp_res.body == "me");
+
+    // Backtracking: /users/me/profile fails under static /users/me and backtracks to /users/{id}/profile
+    params.clear();
+    assert(router.match(httplib23::Method::GET, "/users/me/profile", handler, params) == true);
+    assert(params["id"] == "me");
+
+    // Prefix split: /api/v1 and /api/v1/users both match
+    params.clear();
+    assert(router.match(httplib23::Method::GET, "/api/v1", handler, params) == true);
+    params.clear();
+    assert(router.match(httplib23::Method::GET, "/api/v1/users", handler, params) == true);
+
+    // Zero-alloc match_views with :param
+    httplib23::ParamView pviews[4]{};
+    std::size_t pcount = 0;
+    assert(router.match_views(httplib23::Method::GET, "/files/report.pdf", handler, pviews, 4, pcount) == true);
+    assert(pcount == 1);
+    assert(pviews[0].name == "name");
+    assert(pviews[0].value == "report.pdf");
+
+    // Transparent header lookup & MIME helper
+    tmp_req.headers["Content-Type"] = "application/json";
+    const auto hv = tmp_req.get_header_view("content-type");
+    assert(hv.has_value() && *hv == "application/json");
+    assert(httplib23::get_mime_type("index.html") == "text/html; charset=utf-8");
+    assert(httplib23::get_mime_type("data.wasm") == "application/wasm");
+
     std::println("  -> Router matching tests passed!");
 }
 

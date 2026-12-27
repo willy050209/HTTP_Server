@@ -346,6 +346,15 @@ public:
         return npos;
     }
 
+    size_t find_last_of(char c, size_t pos = npos) const noexcept {
+        if (m_size == 0) return npos;
+        size_t start = (pos >= m_size) ? (m_size - 1) : pos;
+        for (size_t i = start + 1; i > 0; --i) {
+            if (m_data[i - 1] == c) return i - 1;
+        }
+        return npos;
+    }
+
     size_t find_last_of(const char* chars, size_t pos = npos) const noexcept {
         if (m_size == 0 || !chars) return npos;
         size_t chars_len = std::strlen(chars);
@@ -749,11 +758,14 @@ namespace httplib23 {
 /// <summary>
 /// 定義 HTTP 協定狀態碼。
 /// </summary>
-enum class StatusCode : int32_t {
+enum class StatusCode : std::int32_t {
+    Continue = 100,
+    SwitchingProtocols = 101,
     OK = 200,
     Created = 201,
     Accepted = 202,
     NoContent = 204,
+    PartialContent = 206,
     MovedPermanently = 301,
     Found = 302,
     SeeOther = 303,
@@ -765,6 +777,10 @@ enum class StatusCode : int32_t {
     MethodNotAllowed = 405,
     Conflict = 409,
     PayloadTooLarge = 413,
+    URITooLong = 414,
+    RangeNotSatisfiable = 416,
+    TooManyRequests = 429,
+    RequestHeaderFieldsTooLarge = 431,
     InternalServerError = 500,
     NotImplemented = 501,
     BadGateway = 502,
@@ -774,12 +790,15 @@ enum class StatusCode : int32_t {
 /// <summary>
 /// 根據 HTTP 狀態碼獲得標準文字描述。
 /// </summary>
-HTTPLIB23_NODISCARD inline constexpr string_view get_status_message(const int32_t code) noexcept {
+COMPAT_NODISCARD COMPAT_CONSTEXPR_14 auto get_status_message(const std::int32_t code) noexcept -> string_view {
     switch (code) {
+        case 100: return "Continue";
+        case 101: return "Switching Protocols";
         case 200: return "OK";
         case 201: return "Created";
         case 202: return "Accepted";
         case 204: return "No Content";
+        case 206: return "Partial Content";
         case 301: return "Moved Permanently";
         case 302: return "Found";
         case 303: return "See Other";
@@ -791,6 +810,10 @@ HTTPLIB23_NODISCARD inline constexpr string_view get_status_message(const int32_
         case 405: return "Method Not Allowed";
         case 409: return "Conflict";
         case 413: return "Payload Too Large";
+        case 414: return "URI Too Long";
+        case 416: return "Range Not Satisfiable";
+        case 429: return "Too Many Requests";
+        case 431: return "Request Header Fields Too Large";
         case 500: return "Internal Server Error";
         case 501: return "Not Implemented";
         case 502: return "Bad Gateway";
@@ -842,13 +865,16 @@ HTTPLIB23_NODISCARD inline Method string_to_method(const string_view method_str)
 }
 
 /// <summary>
-/// 不分大小寫的 HTTP Header 比較器。
+/// Case-insensitive transparent comparator for HTTP headers (zero-alloc string_view lookup on C++20+).
+/// 不分大小寫之透明 HTTP Header 比較器（C++20+ 支援 string_view 零配置查詢）。
 /// </summary>
 struct CaseInsensitiveCompare {
-    HTTPLIB23_NODISCARD bool operator()(const string_view a, const string_view b) const noexcept {
+    using is_transparent = void;
+
+    COMPAT_NODISCARD auto operator()(const string_view a, const string_view b) const noexcept -> bool {
         if (a.size() != b.size()) return false;
-        for (size_t i = 0; i < a.size(); ++i) {
-            if (std::tolower(static_cast<uint8_t>(a[i])) != std::tolower(static_cast<uint8_t>(b[i]))) {
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            if (std::tolower(static_cast<std::uint8_t>(a[i])) != std::tolower(static_cast<std::uint8_t>(b[i]))) {
                 return false;
             }
         }
@@ -857,19 +883,50 @@ struct CaseInsensitiveCompare {
 };
 
 /// <summary>
-/// 不分大小寫的 HTTP Header Hash 計算器。
+/// Case-insensitive transparent hasher for HTTP headers (FNV-1a based).
+/// 不分大小寫之透明 HTTP Header 雜湊計算器（基於 FNV-1a）。
 /// </summary>
 struct CaseInsensitiveHash {
-    HTTPLIB23_NODISCARD size_t operator()(const string_view str) const noexcept {
-        size_t h = 0;
-        for (size_t i = 0; i < str.size(); ++i) {
-            h = h * 31 + static_cast<size_t>(std::tolower(static_cast<uint8_t>(str[i])));
+    using is_transparent = void;
+
+    COMPAT_NODISCARD auto operator()(const string_view str) const noexcept -> std::size_t {
+        std::size_t h = static_cast<std::size_t>(1469598103934665603ULL);
+        for (std::size_t i = 0; i < str.size(); ++i) {
+            h ^= static_cast<std::size_t>(std::tolower(static_cast<std::uint8_t>(str[i])));
+            h *= static_cast<std::size_t>(1099511628211ULL);
         }
         return h;
     }
 };
 
 using HeaderMap = std::unordered_map<std::string, std::string, CaseInsensitiveHash, CaseInsensitiveCompare>;
+
+/// <summary>
+/// Resolves a standard MIME content type from a file path or extension.
+/// 依據檔案路徑或副檔名解析標準 MIME Content-Type。
+/// </summary>
+COMPAT_NODISCARD inline auto get_mime_type(const string_view path_or_ext) noexcept -> string_view {
+    const std::size_t dot = path_or_ext.find_last_of('.');
+    const string_view ext = (dot != string_view::npos) ? path_or_ext.substr(dot) : path_or_ext;
+    if (ext == ".html" || ext == ".htm") return "text/html; charset=utf-8";
+    if (ext == ".css") return "text/css; charset=utf-8";
+    if (ext == ".js" || ext == ".mjs") return "application/javascript; charset=utf-8";
+    if (ext == ".json") return "application/json; charset=utf-8";
+    if (ext == ".xml") return "application/xml; charset=utf-8";
+    if (ext == ".txt" || ext == ".log" || ext == ".md") return "text/plain; charset=utf-8";
+    if (ext == ".png") return "image/png";
+    if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+    if (ext == ".gif") return "image/gif";
+    if (ext == ".svg") return "image/svg+xml";
+    if (ext == ".ico") return "image/x-icon";
+    if (ext == ".webp") return "image/webp";
+    if (ext == ".woff2") return "font/woff2";
+    if (ext == ".woff") return "font/woff";
+    if (ext == ".pdf") return "application/pdf";
+    if (ext == ".wasm") return "application/wasm";
+    if (ext == ".csv") return "text/csv; charset=utf-8";
+    return "application/octet-stream";
+}
 
 } // namespace httplib23
 // <<< END MODULE: src/detail/types.hpp
@@ -1287,19 +1344,45 @@ struct Request {
     std::map<std::string, std::string> query_params;
     std::unordered_map<std::string, std::string> path_params;
 
-    HTTPLIB23_NODISCARD optional<std::string> get_header(const string_view key) const noexcept {
+    /// <summary>
+    /// Finds a header value by key using transparent zero-allocation lookup on C++20+.
+    /// 依據鍵值查詢標頭值（C++20+ 採用透明零配置查詢）。
+    /// </summary>
+    COMPAT_NODISCARD auto get_header_view(const string_view key) const noexcept -> optional<string_view> {
+#if defined(HTTPLIB23_CPP20)
+        const auto it = headers.find(key);
+#else
         const auto it = headers.find(std::string(key));
-        if (it != headers.end()) return it->second;
+#endif
+        if (it != headers.end()) return string_view(it->second);
         return nullopt;
     }
 
-    HTTPLIB23_NODISCARD optional<std::string> get_param(const string_view key) const noexcept {
+    COMPAT_NODISCARD auto get_header(const string_view key) const noexcept -> optional<std::string> {
+        const auto view = get_header_view(key);
+        if (view.has_value()) return std::string(*view);
+        return nullopt;
+    }
+
+    COMPAT_NODISCARD auto get_param_view(const string_view key) const noexcept -> optional<string_view> {
+        const auto it = query_params.find(std::string(key));
+        if (it != query_params.end()) return string_view(it->second);
+        return nullopt;
+    }
+
+    COMPAT_NODISCARD auto get_param(const string_view key) const noexcept -> optional<std::string> {
         const auto it = query_params.find(std::string(key));
         if (it != query_params.end()) return it->second;
         return nullopt;
     }
 
-    HTTPLIB23_NODISCARD optional<std::string> get_path_param(const string_view key) const noexcept {
+    COMPAT_NODISCARD auto get_path_param_view(const string_view key) const noexcept -> optional<string_view> {
+        const auto it = path_params.find(std::string(key));
+        if (it != path_params.end()) return string_view(it->second);
+        return nullopt;
+    }
+
+    COMPAT_NODISCARD auto get_path_param(const string_view key) const noexcept -> optional<std::string> {
         const auto it = path_params.find(std::string(key));
         if (it != path_params.end()) return it->second;
         return nullopt;
@@ -1637,150 +1720,319 @@ public:
 // filepath: src/detail/router.hpp
 /**
  * @file router.hpp
- * @brief High-performance HTTP route matching engine supporting dynamic path parameters.
- *        高效能 HTTP 路由匹配引擎，支援靜態路徑與動態路徑參數。
+ * @brief Zero-allocation path-compressed Radix Tree HTTP router with dynamic parameter support.
+ *        零配置路徑壓縮 Radix Tree HTTP 路由引擎，支援靜態前綴壓縮與動態路徑參數。
  */
 
 
 namespace httplib23 {
 
 // ============================================================================
-// 5. High Performance Router Engine
+// 5. High Performance Zero-Allocation Compressed Radix Tree Router
 // ============================================================================
+
+/// <summary>
+/// Non-owning view of a captured path parameter name and value (zero heap allocation).
+/// 擷取之路徑參數鍵值對唯讀視圖（零堆積配置）。
+/// </summary>
+struct ParamView {
+    string_view name{};
+    string_view value{};
+};
 
 class Router {
 private:
-    struct Segment {
-        std::string name;
-        bool is_param = false;
+    struct RadixNode {
+        std::string prefix{};
+        std::string param_name{};
+        bool is_param{false};
+        std::unordered_map<Method, RouteEntry> handlers{};
+        std::vector<std::unique_ptr<RadixNode>> static_children{};
+        std::unique_ptr<RadixNode> param_child{};
     };
 
-    struct RouteNode {
-        std::string path_segment;
-        bool is_param = false;
-        std::string param_name;
-        std::unordered_map<Method, RouteEntry> handlers;
-        std::vector<std::unique_ptr<RouteNode>> children;
+    struct PatternToken {
+        std::string text{};
+        bool is_param{false};
     };
 
-    RouteNode m_root;
-    std::vector<RouteEntry> m_routes_flat;
+    RadixNode m_root{};
+    std::vector<RouteEntry> m_routes_flat{};
 
-    HTTPLIB23_NODISCARD static std::vector<Segment> parse_path(const string_view path) {
-        std::vector<Segment> segments;
-        size_t start = 0;
-        while (start < path.size()) {
-            while (start < path.size() && path[start] == '/') ++start;
-            if (start >= path.size()) break;
-            const size_t end = path.find('/', start);
-            const string_view seg_sv = path.substr(start, (end == string_view::npos ? path.size() : end) - start);
-            
-            Segment seg;
-            if (detail::starts_with(seg_sv, '{') && detail::ends_with(seg_sv, '}')) {
-                seg.is_param = true;
-                seg.name = std::string(seg_sv.substr(1, seg_sv.size() - 2));
-            } else if (detail::starts_with(seg_sv, ':')) {
-                seg.is_param = true;
-                seg.name = std::string(seg_sv.substr(1));
-            } else {
-                seg.is_param = false;
-                seg.name = std::string(seg_sv);
-            }
-            segments.push_back(std::move(seg));
-            if (end == string_view::npos) break;
-            start = end + 1;
+    /// <summary>
+    /// Computes the longest common prefix length between two string views.
+    /// 計算兩個 string_view 之最長共同前綴長度。
+    /// </summary>
+    COMPAT_NODISCARD static auto common_prefix_len(const string_view a, const string_view b) noexcept -> std::size_t {
+        const std::size_t n = (a.size() < b.size()) ? a.size() : b.size();
+        std::size_t i = 0;
+        while (i < n && a[i] == b[i]) {
+            ++i;
         }
-        return segments;
+        return i;
     }
 
-public:
-    RouteEntry& add_route(const Method method, std::string path, std::string summary = "") {
-        if (path.empty() || path[0] != '/') {
-            throw std::invalid_argument("Route path must start with '/'");
-        }
-        const auto segments = parse_path(path);
-        RouteNode* current = &m_root;
+    /// <summary>
+    /// Tokenizes a route pattern into alternating literal runs and parameter captures.
+    /// 將路由樣式切分為交替之靜態字面區段與動態參數區段。
+    /// </summary>
+    COMPAT_NODISCARD static auto tokenize_pattern(const string_view pattern) -> std::vector<PatternToken> {
+        std::vector<PatternToken> tokens;
+        std::size_t i = 0;
+        std::string literal;
 
-        for (const auto& seg : segments) {
-            RouteNode* found = nullptr;
-            for (auto& child : current->children) {
-                if (child->is_param == seg.is_param && (seg.is_param || child->path_segment == seg.name)) {
-                    found = child.get();
+        while (i < pattern.size()) {
+            if (pattern[i] == '{') {
+                const std::size_t close = pattern.find('}', i + 1);
+                if (close != string_view::npos) {
+                    if (!literal.empty()) {
+                        tokens.push_back(PatternToken{std::move(literal), false});
+                        literal.clear();
+                    }
+                    tokens.push_back(PatternToken{std::string(pattern.substr(i + 1, close - i - 1)), true});
+                    i = close + 1;
+                    continue;
+                }
+            } else if (pattern[i] == ':' && (i == 0 || pattern[i - 1] == '/')) {
+                const std::size_t slash = pattern.find('/', i + 1);
+                const std::size_t end = (slash == string_view::npos) ? pattern.size() : slash;
+                if (!literal.empty()) {
+                    tokens.push_back(PatternToken{std::move(literal), false});
+                    literal.clear();
+                }
+                tokens.push_back(PatternToken{std::string(pattern.substr(i + 1, end - i - 1)), true});
+                i = end;
+                continue;
+            }
+            literal.push_back(pattern[i]);
+            ++i;
+        }
+
+        if (!literal.empty()) {
+            tokens.push_back(PatternToken{std::move(literal), false});
+        }
+        return tokens;
+    }
+
+    /// <summary>
+    /// Inserts a static literal run into the radix tree, splitting existing edges on shared prefix.
+    /// 將靜態字面區段插入 Radix Tree，於共同前綴處自動分裂既有節點。
+    /// </summary>
+    static auto insert_static(RadixNode* parent, const string_view literal) -> RadixNode* {
+        string_view remaining = literal;
+        RadixNode* current = parent;
+
+        while (!remaining.empty()) {
+            RadixNode* match_child = nullptr;
+            std::size_t lcp = 0;
+
+            for (auto& child : current->static_children) {
+                const std::size_t c = common_prefix_len(child->prefix, remaining);
+                if (c > 0) {
+                    match_child = child.get();
+                    lcp = c;
                     break;
                 }
             }
 
-            if (!found) {
-                auto new_node = std::make_unique<RouteNode>();
-                new_node->is_param = seg.is_param;
-                if (seg.is_param) {
-                    new_node->param_name = seg.name;
-                } else {
-                    new_node->path_segment = seg.name;
-                }
-                found = new_node.get();
-                current->children.push_back(std::move(new_node));
+            if (!match_child) {
+                auto node = std::make_unique<RadixNode>();
+                node->prefix = std::string(remaining);
+                RadixNode* ptr = node.get();
+                current->static_children.push_back(std::move(node));
+                return ptr;
             }
-            current = found;
+
+            if (lcp < match_child->prefix.size()) {
+                // Split existing compressed edge at lcp while preserving node handle references.
+                // 於共同前綴長度 lcp 處分裂既有壓縮邊，並保留既有 RouteEntry 參考有效性。
+                auto split_tail = std::make_unique<RadixNode>();
+                split_tail->prefix = match_child->prefix.substr(lcp);
+                split_tail->handlers = std::move(match_child->handlers);
+                split_tail->static_children = std::move(match_child->static_children);
+                split_tail->param_child = std::move(match_child->param_child);
+                split_tail->param_name = std::move(match_child->param_name);
+
+                match_child->prefix.resize(lcp);
+                match_child->handlers.clear();
+                match_child->static_children.clear();
+                match_child->param_child.reset();
+                match_child->param_name.clear();
+                match_child->static_children.push_back(std::move(split_tail));
+            }
+
+            remaining = remaining.substr(lcp);
+            current = match_child;
+        }
+        return current;
+    }
+
+    auto collect_routes_recursive(const RadixNode* node, std::vector<RouteEntry>& routes) const -> void {
+        for (const auto& pair : node->handlers) {
+            routes.push_back(pair.second);
+        }
+        for (const auto& child : node->static_children) {
+            collect_routes_recursive(child.get(), routes);
+        }
+        if (node->param_child) {
+            collect_routes_recursive(node->param_child.get(), routes);
+        }
+    }
+
+    COMPAT_NODISCARD static auto match_node(
+        const RadixNode* node,
+        const string_view remaining,
+        const Method method,
+        HandlerFunc& out_handler,
+        ParamView* out_params,
+        const std::size_t max_params,
+        std::size_t& out_count,
+        const bool allow_get_fallback
+    ) noexcept -> bool {
+        if (remaining.empty()) {
+            const auto it = node->handlers.find(method);
+            if (it != node->handlers.end()) {
+                out_handler = it->second.handler;
+                return true;
+            }
+            if (allow_get_fallback && method == Method::HEAD) {
+                const auto get_it = node->handlers.find(Method::GET);
+                if (get_it != node->handlers.end()) {
+                    out_handler = get_it->second.handler;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Priority 1: Static compressed prefix children (exact literal beats wildcard param).
+        // 優先權 1：靜態壓縮前綴子節點（精確字面匹配優先於動態參數）。
+        for (const auto& child : node->static_children) {
+            const string_view pfx(child->prefix);
+            if (remaining.size() >= pfx.size() &&
+                std::memcmp(remaining.data(), pfx.data(), pfx.size()) == 0) {
+                const std::size_t saved_count = out_count;
+                if (match_node(child.get(), remaining.substr(pfx.size()), method,
+                               out_handler, out_params, max_params, out_count, allow_get_fallback)) {
+                    return true;
+                }
+                out_count = saved_count;
+            }
+        }
+
+        // Priority 2: Dynamic parameter child capturing until next '/' or end.
+        // 優先權 2：動態參數子節點，擷取至下一個 '/' 或結尾。
+        if (node->param_child) {
+            const std::size_t slash = remaining.find('/');
+            const std::size_t seg_len = (slash == string_view::npos) ? remaining.size() : slash;
+            if (seg_len > 0) {
+                const std::size_t saved_count = out_count;
+                if (out_params && out_count < max_params) {
+                    out_params[out_count] = ParamView{
+                        string_view(node->param_child->param_name),
+                        remaining.substr(0, seg_len)
+                    };
+                    ++out_count;
+                }
+                if (match_node(node->param_child.get(), remaining.substr(seg_len), method,
+                               out_handler, out_params, max_params, out_count, allow_get_fallback)) {
+                    return true;
+                }
+                out_count = saved_count;
+            }
+        }
+
+        return false;
+    }
+
+public:
+    /// <summary>
+    /// Registers a route handler under the given HTTP method and path pattern.
+    /// 註冊指定 HTTP 動詞與路徑樣式之路由處理器。
+    /// </summary>
+    auto add_route(const Method method, std::string path, std::string summary = "") -> RouteEntry& {
+        if (path.empty() || path[0] != '/') {
+            throw std::invalid_argument("Route path must start with '/'");
+        }
+
+        const auto tokens = tokenize_pattern(path);
+        RadixNode* current = &m_root;
+
+        for (const auto& tok : tokens) {
+            if (!tok.is_param) {
+                current = insert_static(current, tok.text);
+            } else {
+                if (!current->param_child) {
+                    auto pnode = std::make_unique<RadixNode>();
+                    pnode->is_param = true;
+                    pnode->param_name = tok.text;
+                    current->param_child = std::move(pnode);
+                } else if (current->param_child->param_name != tok.text) {
+                    current->param_child->param_name = tok.text;
+                }
+                current = current->param_child.get();
+            }
         }
 
         RouteEntry entry;
         entry.meta.method = method;
         entry.meta.pattern = path;
         entry.meta.summary = std::move(summary);
-        
+
         current->handlers[method] = entry;
         m_routes_flat.push_back(entry);
         return current->handlers[method];
     }
 
-    HTTPLIB23_NODISCARD bool match(const Method method, const string_view path, HandlerFunc& out_handler, std::unordered_map<std::string, std::string>& out_params) const {
-        const auto segments = parse_path(path);
-        return match_recursive(&m_root, segments, 0, method, out_handler, out_params);
+    /// <summary>
+    /// Zero-allocation route matching writing captured parameter views into a caller-owned buffer.
+    /// 零配置路由匹配，將擷取之路徑參數視圖寫入呼叫端提供的緩衝區。
+    /// </summary>
+    COMPAT_NODISCARD auto match_views(
+        const Method method,
+        const string_view path,
+        HandlerFunc& out_handler,
+        ParamView* out_params,
+        const std::size_t max_params,
+        std::size_t& out_count,
+        const bool allow_get_fallback = false
+    ) const noexcept -> bool {
+        out_count = 0;
+        if (path.empty()) return false;
+        return match_node(&m_root, path, method, out_handler, out_params, max_params, out_count, allow_get_fallback);
     }
 
-    HTTPLIB23_NODISCARD std::vector<RouteEntry> get_routes() const {
+    /// <summary>
+    /// Backwards-compatible route matching populating a std::unordered_map of path parameters.
+    /// 向下相容之路由匹配介面，將擷取之路徑參數填入 std::unordered_map。
+    /// </summary>
+    COMPAT_NODISCARD auto match(
+        const Method method,
+        const string_view path,
+        HandlerFunc& out_handler,
+        std::unordered_map<std::string, std::string>& out_params,
+        const bool allow_get_fallback = false
+    ) const -> bool {
+        static constexpr std::size_t MAX_STACK_PARAMS = 16;
+        ParamView views[MAX_STACK_PARAMS]{};
+        std::size_t count = 0;
+        const bool ok = match_views(method, path, out_handler, views, MAX_STACK_PARAMS, count, allow_get_fallback);
+        if (ok) {
+            for (std::size_t i = 0; i < count; ++i) {
+                out_params[std::string(views[i].name)] = std::string(views[i].value);
+            }
+        }
+        return ok;
+    }
+
+    /// <summary>
+    /// Returns metadata entries for all registered routes (used by OpenAPI generator).
+    /// 回傳所有已註冊路由之元資料清單（供 OpenAPI 產生器使用）。
+    /// </summary>
+    COMPAT_NODISCARD auto get_routes() const -> std::vector<RouteEntry> {
         std::vector<RouteEntry> routes;
         collect_routes_recursive(&m_root, routes);
         return routes;
-    }
-
-private:
-    void collect_routes_recursive(const RouteNode* node, std::vector<RouteEntry>& routes) const {
-        for (const auto& pair : node->handlers) {
-            routes.push_back(pair.second);
-        }
-        for (const auto& child : node->children) {
-            collect_routes_recursive(child.get(), routes);
-        }
-    }
-
-private:
-    bool match_recursive(const RouteNode* current, const std::vector<Segment>& segments, const size_t index, const Method method, HandlerFunc& out_handler, std::unordered_map<std::string, std::string>& out_params) const {
-        if (index == segments.size()) {
-            const auto it = current->handlers.find(method);
-            if (it != current->handlers.end()) {
-                out_handler = it->second.handler;
-                return true;
-            }
-            return false;
-        }
-
-        const auto& seg = segments[index];
-        for (const auto& child : current->children) {
-            if (!child->is_param && child->path_segment == seg.name) {
-                if (match_recursive(child.get(), segments, index + 1, method, out_handler, out_params)) {
-                    return true;
-                }
-            } else if (child->is_param) {
-                out_params[child->param_name] = seg.name;
-                if (match_recursive(child.get(), segments, index + 1, method, out_handler, out_params)) {
-                    return true;
-                }
-                out_params.erase(child->param_name);
-            }
-        }
-        return false;
     }
 };
 

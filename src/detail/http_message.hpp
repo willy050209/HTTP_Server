@@ -24,19 +24,45 @@ struct Request {
     std::map<std::string, std::string> query_params;
     std::unordered_map<std::string, std::string> path_params;
 
-    HTTPLIB23_NODISCARD optional<std::string> get_header(const string_view key) const noexcept {
+    /// <summary>
+    /// Finds a header value by key using transparent zero-allocation lookup on C++20+.
+    /// 依據鍵值查詢標頭值（C++20+ 採用透明零配置查詢）。
+    /// </summary>
+    COMPAT_NODISCARD auto get_header_view(const string_view key) const noexcept -> optional<string_view> {
+#if defined(HTTPLIB23_CPP20)
+        const auto it = headers.find(key);
+#else
         const auto it = headers.find(std::string(key));
-        if (it != headers.end()) return it->second;
+#endif
+        if (it != headers.end()) return string_view(it->second);
         return nullopt;
     }
 
-    HTTPLIB23_NODISCARD optional<std::string> get_param(const string_view key) const noexcept {
+    COMPAT_NODISCARD auto get_header(const string_view key) const noexcept -> optional<std::string> {
+        const auto view = get_header_view(key);
+        if (view.has_value()) return std::string(*view);
+        return nullopt;
+    }
+
+    COMPAT_NODISCARD auto get_param_view(const string_view key) const noexcept -> optional<string_view> {
+        const auto it = query_params.find(std::string(key));
+        if (it != query_params.end()) return string_view(it->second);
+        return nullopt;
+    }
+
+    COMPAT_NODISCARD auto get_param(const string_view key) const noexcept -> optional<std::string> {
         const auto it = query_params.find(std::string(key));
         if (it != query_params.end()) return it->second;
         return nullopt;
     }
 
-    HTTPLIB23_NODISCARD optional<std::string> get_path_param(const string_view key) const noexcept {
+    COMPAT_NODISCARD auto get_path_param_view(const string_view key) const noexcept -> optional<string_view> {
+        const auto it = path_params.find(std::string(key));
+        if (it != path_params.end()) return string_view(it->second);
+        return nullopt;
+    }
+
+    COMPAT_NODISCARD auto get_path_param(const string_view key) const noexcept -> optional<std::string> {
         const auto it = path_params.find(std::string(key));
         if (it != path_params.end()) return it->second;
         return nullopt;

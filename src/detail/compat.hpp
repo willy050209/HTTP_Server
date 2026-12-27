@@ -218,6 +218,15 @@ public:
         return npos;
     }
 
+    size_t find_last_of(char c, size_t pos = npos) const noexcept {
+        if (m_size == 0) return npos;
+        size_t start = (pos >= m_size) ? (m_size - 1) : pos;
+        for (size_t i = start + 1; i > 0; --i) {
+            if (m_data[i - 1] == c) return i - 1;
+        }
+        return npos;
+    }
+
     size_t find_last_of(const char* chars, size_t pos = npos) const noexcept {
         if (m_size == 0 || !chars) return npos;
         size_t chars_len = std::strlen(chars);
