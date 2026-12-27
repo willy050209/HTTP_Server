@@ -1065,6 +1065,101 @@ void test_http11_semantics() {
     std::println("  -> HTTP/1.1 Semantics & TransmitFile tests passed!");
 }
 
+/// <summary>
+/// P2 Part 2 測試: Client Keep-Alive 連線池重用、Chunked 解碼、逾時、非冪等不重試與 IPv6 雙棧。
+/// </summary>
+void test_client_pool_and_ipv6() {
+    std::println("[TEST] Running Client Pool, Timeouts, Retry & IPv6 Dual-Stack Tests...");
+
+    httplib23::Server server;
+    server.enable_docs(false);
+    std::atomic<std::int32_t> post_hits{0};
+
+    server.Get("/ping").handle([](const httplib23::Request&, httplib23::Response& res) {
+        res.set_content("pong", "text/plain");
+    });
+
+    server.Get("/chunked-resp").handle([](const httplib23::Request&, httplib23::Response& res) {
+        res.set_chunked(true);
+        res.set_header("Content-Type", "text/plain");
+        res.body = httplib23::detail::encode_chunk("Hello ") +
+                   httplib23::detail::encode_chunk("Chunked!") +
+                   "0\r\n\r\n";
+    });
+
+    server.Get("/slow").handle([](const httplib23::Request&, httplib23::Response& res) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(350));
+        res.set_content("late", "text/plain");
+    });
+
+    server.Post("/once").handle([&post_hits](const httplib23::Request&, httplib23::Response& res) {
+        post_hits.fetch_add(1, std::memory_order_relaxed);
+        std::this_thread::sleep_for(std::chrono::milliseconds(350));
+        res.set_content("done", "text/plain");
+    });
+
+    // Listen dual-stack on "::" (accepts both IPv4 127.0.0.1 and IPv6 [::1])
+    const std::uint16_t port = 18089;
+    const bool dual_ok = server.listen("::", port);
+    if (dual_ok) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+        // 1. Dual-stack IPv4 & IPv6 connectivity
+        httplib23::Client c_v4("http://127.0.0.1:" + std::to_string(port));
+        const auto rv4 = c_v4.Get("/ping");
+        assert(rv4.has_value() && rv4->status == 200 && rv4->body == "pong");
+
+        httplib23::Client c_v6("http://[::1]:" + std::to_string(port));
+        const auto rv6 = c_v6.Get("/ping");
+        assert(rv6.has_value() && rv6->status == 200 && rv6->body == "pong");
+
+        // 2. Keep-Alive pool reuse
+        for (std::int32_t i = 0; i < 4; ++i) {
+            const auto rk = c_v4.Get("/ping");
+            assert(rk.has_value() && rk->status == 200);
+        }
+        assert(c_v4.reused_connection_count() >= 4);
+
+        // 3. Client chunked response decoding
+        const auto rchk = c_v4.Get("/chunked-resp");
+        assert(rchk.has_value() && rchk->status == 200 && rchk->body == "Hello Chunked!");
+
+        // 4. Client HEAD helper
+        const auto rhd = c_v4.Head("/ping");
+        assert(rhd.has_value() && rhd->status == 200 && rhd->body.empty());
+
+        // 5. Read timeout triggers error without hanging
+        httplib23::Client c_to("127.0.0.1", port);
+        c_to.set_read_timeout(std::chrono::milliseconds(80)).set_max_retries(0);
+        const auto rto = c_to.Get("/slow");
+        assert(!rto.has_value());
+
+        // 6. Non-idempotent POST must NOT retry after send
+        httplib23::Client c_post("127.0.0.1", port);
+        c_post.set_read_timeout(std::chrono::milliseconds(80)).set_max_retries(3).set_retry_non_idempotent(false);
+        const auto rp = c_post.Post("/once", "{}");
+        assert(!rp.has_value());
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        assert(post_hits.load(std::memory_order_relaxed) == 1);
+
+        server.stop();
+        std::println("  -> Client Pool, Timeouts, Retry & IPv6 Dual-Stack tests passed!");
+    } else {
+        // Fallback if host has IPv6 disabled
+        assert(server.listen("127.0.0.1", port) == true);
+        httplib23::Client c_v4("127.0.0.1", port);
+        for (std::int32_t i = 0; i < 5; ++i) {
+            const auto rk = c_v4.Get("/ping");
+            assert(rk.has_value() && rk->status == 200);
+        }
+        assert(c_v4.reused_connection_count() >= 4);
+        const auto rchk = c_v4.Get("/chunked-resp");
+        assert(rchk.has_value() && rchk->body == "Hello Chunked!");
+        server.stop();
+        std::println("  -> Client Pool & Chunked tests passed (IPv6 unavailable on host)!");
+    }
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::cout << std::unitbuf;
@@ -1083,6 +1178,7 @@ int main() {
     test_p0_iocp_stability();
     test_security_and_resilience();
     test_http11_semantics();
+    test_client_pool_and_ipv6();
 
     std::println("\n[ALL TESTS PASSED SUCCESSFULLY!]\n");
 

@@ -177,26 +177,75 @@ public:
         m_iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
         if (m_iocp == NULL) return false;
 
-        m_listen_socket = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
-        if (m_listen_socket == invalid_socket) return false;
+        // Resolve bind address supporting IPv4, IPv6, Dual-Stack ("::" with IPV6_V6ONLY=0), and hostnames.
+        // 解析監聽位址，支援 IPv4、IPv6、雙棧（"::" 搭配 IPV6_V6ONLY=0）與主機名稱。
+        sockaddr_storage bind_addr{};
+        int bind_addr_len = 0;
+        int bind_family = AF_INET;
+        std::string clean_host = host;
+        if (clean_host.size() >= 2 && clean_host.front() == '[' && clean_host.back() == ']') {
+            clean_host = clean_host.substr(1, clean_host.size() - 2);
+        }
+
+        sockaddr_in addr4{};
+        sockaddr_in6 addr6{};
+        if (::inet_pton(AF_INET, clean_host.c_str(), &addr4.sin_addr) == 1) {
+            addr4.sin_family = AF_INET;
+            addr4.sin_port = htons(port);
+            std::memcpy(&bind_addr, &addr4, sizeof(addr4));
+            bind_addr_len = static_cast<int>(sizeof(addr4));
+            bind_family = AF_INET;
+        } else if (::inet_pton(AF_INET6, clean_host.c_str(), &addr6.sin6_addr) == 1) {
+            addr6.sin6_family = AF_INET6;
+            addr6.sin6_port = htons(port);
+            std::memcpy(&bind_addr, &addr6, sizeof(addr6));
+            bind_addr_len = static_cast<int>(sizeof(addr6));
+            bind_family = AF_INET6;
+        } else {
+            addrinfo hints{}, *res = nullptr;
+            hints.ai_family = AF_UNSPEC;
+            hints.ai_socktype = SOCK_STREAM;
+            hints.ai_protocol = IPPROTO_TCP;
+            hints.ai_flags = AI_PASSIVE;
+            const std::string port_str = std::to_string(port);
+            if (::getaddrinfo(clean_host.empty() ? nullptr : clean_host.c_str(), port_str.c_str(), &hints, &res) != 0 || !res) {
+                CloseHandle(m_iocp);
+                m_iocp = INVALID_HANDLE_VALUE;
+                return false;
+            }
+            std::memcpy(&bind_addr, res->ai_addr, res->ai_addrlen);
+            bind_addr_len = static_cast<int>(res->ai_addrlen);
+            bind_family = res->ai_family;
+            ::freeaddrinfo(res);
+        }
+
+        m_listen_socket = WSASocketW(bind_family, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
+        if (m_listen_socket == invalid_socket) {
+            CloseHandle(m_iocp);
+            m_iocp = INVALID_HANDLE_VALUE;
+            return false;
+        }
 
         BOOL reuse = TRUE;
         setsockopt(m_listen_socket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+        if (bind_family == AF_INET6 && clean_host == "::") {
+            DWORD v6only = 0;
+            ::setsockopt(m_listen_socket, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
+        }
 
-        sockaddr_in server_addr{};
-        server_addr.sin_family = AF_INET;
-        server_addr.sin_port = htons(port);
-        inet_pton(AF_INET, host.c_str(), &server_addr.sin_addr);
-
-        if (bind(m_listen_socket, reinterpret_cast<sockaddr*>(&server_addr), sizeof(server_addr)) == socket_error_val) {
+        if (bind(m_listen_socket, reinterpret_cast<sockaddr*>(&bind_addr), bind_addr_len) == socket_error_val) {
             close_socket(m_listen_socket);
             m_listen_socket = invalid_socket;
+            CloseHandle(m_iocp);
+            m_iocp = INVALID_HANDLE_VALUE;
             return false;
         }
 
         if (::listen(m_listen_socket, SOMAXCONN) == socket_error_val) {
             close_socket(m_listen_socket);
             m_listen_socket = invalid_socket;
+            CloseHandle(m_iocp);
+            m_iocp = INVALID_HANDLE_VALUE;
             return false;
         }
 
@@ -205,7 +254,7 @@ public:
 #if defined(HTTPLIB23_PLATFORM_WINDOWS)
         m_iocp_draining.store(false, std::memory_order_release);
         m_pending_io.store(0, std::memory_order_release);
-        m_listen_family = AF_INET;
+        m_listen_family = bind_family;
 #endif
         m_pool = std::make_unique<ThreadPool>();
 
