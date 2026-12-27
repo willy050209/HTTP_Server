@@ -901,7 +901,13 @@ void test_security_and_resilience() {
         addr.sin_port = htons(port);
         ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
         assert(::connect(held, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != socket_error_val);
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        // Send one keep-alive request on held socket so server registration is deterministically complete.
+        const char ka_req[] = "GET /ok HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n";
+        ::send(held, ka_req, static_cast<int>(sizeof(ka_req) - 1), 0);
+        char ka_buf[256]{};
+        const ssize_t ka_n = ::recv(held, ka_buf, static_cast<int>(sizeof(ka_buf) - 1), 0);
+        assert(ka_n > 0);
+        assert(std::string(ka_buf, static_cast<std::size_t>(ka_n)).find("200 OK") != std::string::npos);
 
         const std::string r_503 = raw_http_exchange(port,
             "GET /ok HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");

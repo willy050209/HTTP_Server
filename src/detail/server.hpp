@@ -589,6 +589,11 @@ private:
             return;
         }
 
+        // Update accepted socket context before any send/shutdown (required for AcceptEx sockets).
+        // 在任何 send/shutdown 之前先呼叫 SO_UPDATE_ACCEPT_CONTEXT（AcceptEx 必須）。
+        ::setsockopt(client_socket, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
+                     reinterpret_cast<const char*>(&m_listen_socket), sizeof(m_listen_socket));
+
         // Connection limit backpressure: reject excess connections immediately with 503.
         // 連線上限背壓防護：超出 max_connections 時立即回傳 503 並關閉連線。
         if (m_limits.max_connections > 0 &&
@@ -605,8 +610,6 @@ private:
             return;
         }
 
-        ::setsockopt(client_socket, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
-                     reinterpret_cast<const char*>(&m_listen_socket), sizeof(m_listen_socket));
         int nodelay = 1;
         ::setsockopt(client_socket, IPPROTO_TCP, TCP_NODELAY,
                      reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
