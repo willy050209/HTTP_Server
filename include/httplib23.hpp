@@ -1,6 +1,24 @@
 // filepath: include/httplib23.hpp
+// AUTO-GENERATED FILE — DO NOT EDIT DIRECTLY.
+// Edit modular sources under src/detail/*.hpp and regenerate with:
+//   python scripts/amalgamate.py
+/**
+ * @file httplib23.hpp
+ * @brief Single-header distribution of httplib23 (auto-generated from src/detail/*.hpp).
+ *        Modern C++23 high-concurrency HTTP/1.1 Server & Client with C++14/17/20 compatibility.
+ *        httplib23 單一標頭發行版（由 src/detail/*.hpp 自動合併生成）。
+ *        支援 C++14/17/20/23 全標準相容之高併發 HTTP/1.1 伺服器與客戶端。
+ */
 #ifndef HTTPLIB23_HPP
 #define HTTPLIB23_HPP
+
+// >>> BEGIN MODULE: src/detail/platform.hpp
+// filepath: src/detail/platform.hpp
+/**
+ * @file platform.hpp
+ * @brief Platform detection and low-level WinSock2/POSIX socket abstraction layer.
+ *        平台偵測與底層 WinSock2/POSIX Socket 抽象層。
+ */
 
 // ============================================================================
 // Platform Detection & Socket Abstraction Layer
@@ -107,6 +125,16 @@
 #ifdef ERROR
 #undef ERROR
 #endif
+// <<< END MODULE: src/detail/platform.hpp
+
+// >>> BEGIN MODULE: src/detail/compat.hpp
+// filepath: src/detail/compat.hpp
+/**
+ * @file compat.hpp
+ * @brief C++11/14/17/20/23 compatibility layer, network RAII context, and security constants.
+ *        C++11/14/17/20/23 向下相容層、網路 RAII 生命週期管理器與安全限制常數。
+ */
+
 
 // ============================================================================
 // Standard Version Detection & Backward Compatibility Layer (C++23/20/17/11)
@@ -198,6 +226,43 @@
 #else
     #define HTTPLIB23_HAS_PRINT 0
 #endif
+
+// Additional compatibility macros & utilities (C++11/14/17/20/23)
+// 額外向下相容巨集與工具（C++11/14/17/20/23）
+#if defined(HTTPLIB23_CPP14)
+    #define COMPAT_CONSTEXPR_14 constexpr
+#else
+    #define COMPAT_CONSTEXPR_14 inline
+#endif
+
+#if defined(HTTPLIB23_CPP17)
+    #define COMPAT_CONSTEXPR_17 constexpr
+    #define COMPAT_INLINE_VAR inline
+#else
+    #define COMPAT_CONSTEXPR_17 inline
+    #define COMPAT_INLINE_VAR
+#endif
+
+#if defined(HTTPLIB23_CPP20)
+    #define COMPAT_CONSTEXPR_20 constexpr
+#else
+    #define COMPAT_CONSTEXPR_20 inline
+#endif
+
+#if defined(_MSC_VER)
+    #define COMPAT_ALWAYS_INLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+    #define COMPAT_ALWAYS_INLINE inline __attribute__((always_inline))
+#else
+    #define COMPAT_ALWAYS_INLINE inline
+#endif
+
+#define COMPAT_NODISCARD HTTPLIB23_NODISCARD
+
+#if defined(HTTPLIB23_CPP20) && __has_include(<span>)
+    #include <span>
+#endif
+
 
 namespace httplib23 {
 namespace compat {
@@ -618,6 +683,64 @@ static constexpr size_t MAX_BODY_SIZE = 10 * 1024 * 1024;       // 10 MB Max Bod
 static constexpr size_t MAX_QUEUE_SIZE = 10000;                // Max Bounded Queue Size
 static constexpr std::chrono::seconds CONNECTION_TIMEOUT{15};  // 15s Slowloris Timeout
 
+namespace compat {
+
+#if defined(HTTPLIB23_CPP20) && defined(__cpp_lib_span)
+template <typename T, std::size_t Extent = std::dynamic_extent>
+using span = std::span<T, Extent>;
+#else
+template <typename T>
+class span {
+private:
+    T* m_data = nullptr;
+    std::size_t m_size = 0;
+
+public:
+    constexpr span() noexcept = default;
+    constexpr span(T* ptr, std::size_t count) noexcept : m_data(ptr), m_size(count) {}
+    template <std::size_t N>
+    constexpr span(T (&arr)[N]) noexcept : m_data(arr), m_size(N) {}
+
+    COMPAT_NODISCARD constexpr auto data() const noexcept -> T* { return m_data; }
+    COMPAT_NODISCARD constexpr auto size() const noexcept -> std::size_t { return m_size; }
+    COMPAT_NODISCARD constexpr auto empty() const noexcept -> bool { return m_size == 0; }
+    COMPAT_NODISCARD constexpr auto operator[](std::size_t idx) const noexcept -> T& { return m_data[idx]; }
+    COMPAT_NODISCARD constexpr auto begin() const noexcept -> T* { return m_data; }
+    COMPAT_NODISCARD constexpr auto end() const noexcept -> T* { return m_data + m_size; }
+
+    COMPAT_NODISCARD COMPAT_CONSTEXPR_14 auto subspan(std::size_t offset, std::size_t count = static_cast<std::size_t>(-1)) const noexcept -> span<T> {
+        if (offset >= m_size) return span<T>();
+        const std::size_t rem = m_size - offset;
+        const std::size_t len = (count == static_cast<std::size_t>(-1) || count > rem) ? rem : count;
+        return span<T>(m_data + offset, len);
+    }
+};
+#endif
+
+#if defined(HTTPLIB23_CPP17)
+using std::clamp;
+#else
+template <typename T>
+COMPAT_NODISCARD constexpr auto clamp(const T& v, const T& lo, const T& hi) -> const T& {
+    return (v < lo) ? lo : (hi < v) ? hi : v;
+}
+#endif
+
+} // namespace compat
+} // namespace httplib23
+// <<< END MODULE: src/detail/compat.hpp
+
+// >>> BEGIN MODULE: src/detail/types.hpp
+// filepath: src/detail/types.hpp
+/**
+ * @file types.hpp
+ * @brief Core HTTP enums, status code messages, methods, and case-insensitive header maps.
+ *        核心 HTTP 列舉型別、狀態碼文字對照、請求動詞與不分大小寫 Header Map。
+ */
+
+
+namespace httplib23 {
+
 // ============================================================================
 // 1. Core HTTP Enums & Types
 // ============================================================================
@@ -747,6 +870,20 @@ struct CaseInsensitiveHash {
 
 using HeaderMap = std::unordered_map<std::string, std::string, CaseInsensitiveHash, CaseInsensitiveCompare>;
 
+} // namespace httplib23
+// <<< END MODULE: src/detail/types.hpp
+
+// >>> BEGIN MODULE: src/detail/utils.hpp
+// filepath: src/detail/utils.hpp
+/**
+ * @file utils.hpp
+ * @brief Pure string, URL, query string, and JSON escaping utility functions.
+ *        純函數式字串處理、URL 編解碼、Query String 解析與 JSON 跳脫工具函式。
+ */
+
+
+namespace httplib23 {
+
 // ============================================================================
 // 2. Utility Pure Functions
 // ============================================================================
@@ -873,6 +1010,20 @@ HTTPLIB23_NODISCARD inline std::string escape_json(const string_view str) {
 }
 
 } // namespace detail
+
+} // namespace httplib23
+// <<< END MODULE: src/detail/utils.hpp
+
+// >>> BEGIN MODULE: src/detail/logger.hpp
+// filepath: src/detail/logger.hpp
+/**
+ * @file logger.hpp
+ * @brief Asynchronous producer-consumer logging engine with source_location capture.
+ *        非同步生產者-消費者日誌引擎，支援零巨集 source_location 追蹤。
+ */
+
+
+namespace httplib23 {
 
 // ============================================================================
 // 2.1 Asynchronous Logging Engine (Producer-Consumer Pattern)
@@ -1108,6 +1259,20 @@ inline void log_error(log_location_fmt fmt_loc, Args&&... args) {
 }
 #endif
 
+} // namespace httplib23
+// <<< END MODULE: src/detail/logger.hpp
+
+// >>> BEGIN MODULE: src/detail/http_message.hpp
+// filepath: src/detail/http_message.hpp
+/**
+ * @file http_message.hpp
+ * @brief HTTP Request, Response, and HandlerFunc data structures.
+ *        HTTP Request、Response 與 HandlerFunc 核心資料結構。
+ */
+
+
+namespace httplib23 {
+
 // ============================================================================
 // 3. Request & Response Objects
 // ============================================================================
@@ -1211,6 +1376,20 @@ struct Response {
 };
 
 using HandlerFunc = std::function<void(const Request&, Response&)>;
+
+} // namespace httplib23
+// <<< END MODULE: src/detail/http_message.hpp
+
+// >>> BEGIN MODULE: src/detail/openapi.hpp
+// filepath: src/detail/openapi.hpp
+/**
+ * @file openapi.hpp
+ * @brief Route metadata, FluentRoute API, OpenAPI 3.0.3 generator, Swagger UI and Scalar UI.
+ *        路由元資料、FluentRoute 鏈式 API、OpenAPI 3.0.3 產生器、Swagger UI 與 Scalar UI。
+ */
+
+
+namespace httplib23 {
 
 // ============================================================================
 // 4. OpenAPI & Swagger UI / Scalar UI Documentation Generator
@@ -1450,6 +1629,20 @@ public:
     }
 };
 
+} // namespace httplib23
+// <<< END MODULE: src/detail/openapi.hpp
+
+// >>> BEGIN MODULE: src/detail/router.hpp
+// filepath: src/detail/router.hpp
+/**
+ * @file router.hpp
+ * @brief High-performance HTTP route matching engine supporting dynamic path parameters.
+ *        高效能 HTTP 路由匹配引擎，支援靜態路徑與動態路徑參數。
+ */
+
+
+namespace httplib23 {
+
 // ============================================================================
 // 5. High Performance Router Engine
 // ============================================================================
@@ -1589,6 +1782,37 @@ private:
         return false;
     }
 };
+
+} // namespace httplib23
+// <<< END MODULE: src/detail/router.hpp
+
+// >>> BEGIN MODULE: src/detail/middleware.hpp
+// filepath: src/detail/middleware.hpp
+/**
+ * @file middleware.hpp
+ * @brief Built-in HTTP middleware components (CORS, Rate Limiter, Static Files).
+ *        內建 HTTP 中介層元件（CORS、速率限制器、靜態檔案服務）。
+ */
+
+
+namespace httplib23 {
+
+// Built-in middleware implementations are added in subsequent milestones.
+// 內建中介層實作將於後續里程碑加入。
+
+} // namespace httplib23
+// <<< END MODULE: src/detail/middleware.hpp
+
+// >>> BEGIN MODULE: src/detail/multiplexer.hpp
+// filepath: src/detail/multiplexer.hpp
+/**
+ * @file multiplexer.hpp
+ * @brief Cross-platform I/O multiplexer abstractions (epoll, io_uring, kqueue) and DocOptions.
+ *        跨平台 I/O 多路復用引擎抽象（epoll、io_uring、kqueue）與 DocOptions 設定。
+ */
+
+
+namespace httplib23 {
 
 // ============================================================================
 // 6. Cross-Platform I/O Multiplexer Engine Abstraction
@@ -1899,6 +2123,20 @@ struct DocOptions {
     std::string version = "1.0.0";
 };
 
+} // namespace httplib23
+// <<< END MODULE: src/detail/multiplexer.hpp
+
+// >>> BEGIN MODULE: src/detail/thread_pool.hpp
+// filepath: src/detail/thread_pool.hpp
+/**
+ * @file thread_pool.hpp
+ * @brief Bounded-queue worker thread pool for background task execution.
+ *        具佇列上限保護之背景工作執行緒池。
+ */
+
+
+namespace httplib23 {
+
 // ============================================================================
 // 7. Thread Pool Engine (With Bounded Queue Size)
 // ============================================================================
@@ -1957,6 +2195,37 @@ public:
     }
 };
 
+} // namespace httplib23
+// <<< END MODULE: src/detail/thread_pool.hpp
+
+// >>> BEGIN MODULE: src/detail/websocket.hpp
+// filepath: src/detail/websocket.hpp
+/**
+ * @file websocket.hpp
+ * @brief Server-Sent Events (SSE) and WebSocket (RFC 6455) streaming abstractions.
+ *        伺服器推送事件（SSE）與 WebSocket（RFC 6455）串流抽象介面。
+ */
+
+
+namespace httplib23 {
+
+// SSE and WebSocket implementations are added in subsequent milestones.
+// SSE 與 WebSocket 實作將於後續里程碑加入。
+
+} // namespace httplib23
+// <<< END MODULE: src/detail/websocket.hpp
+
+// >>> BEGIN MODULE: src/detail/session.hpp
+// filepath: src/detail/session.hpp
+/**
+ * @file session.hpp
+ * @brief Per-connection HTTP session state machine and platform I/O contexts.
+ *        每連線 HTTP Session 狀態機與跨平台 I/O 上下文結構。
+ */
+
+
+namespace httplib23 {
+
 // ============================================================================
 // 8. Connection Session State Machine (Data-Race-Free Atomic Timestamp)
 // ============================================================================
@@ -2007,6 +2276,20 @@ struct ConnectionSession {
         return last_active_ms.load(std::memory_order_relaxed);
     }
 };
+
+} // namespace httplib23
+// <<< END MODULE: src/detail/session.hpp
+
+// >>> BEGIN MODULE: src/detail/server.hpp
+// filepath: src/detail/server.hpp
+/**
+ * @file server.hpp
+ * @brief Cross-platform asynchronous HTTP Server (Windows IOCP / Linux epoll & io_uring / macOS kqueue).
+ *        跨平台非同步 HTTP 伺服器（Windows IOCP / Linux epoll & io_uring / macOS kqueue）。
+ */
+
+
+namespace httplib23 {
 
 // ============================================================================
 // 9. Server Implementation (IOCP / epoll / kqueue)
@@ -2770,6 +3053,20 @@ private:
     }
 };
 
+} // namespace httplib23
+// <<< END MODULE: src/detail/server.hpp
+
+// >>> BEGIN MODULE: src/detail/client.hpp
+// filepath: src/detail/client.hpp
+/**
+ * @file client.hpp
+ * @brief High-resilience HTTP/1.1 Client with URL parsing and expected-based error handling.
+ *        高韌性 HTTP/1.1 客戶端，具備智慧 URL 解析與 expected 型別安全錯誤處理。
+ */
+
+
+namespace httplib23 {
+
 // ============================================================================
 // 10. HTTP Client Engine
 // ============================================================================
@@ -2943,5 +3240,6 @@ private:
 };
 
 } // namespace httplib23
+// <<< END MODULE: src/detail/client.hpp
 
 #endif // HTTPLIB23_HPP

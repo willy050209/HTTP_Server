@@ -6,6 +6,15 @@ echo Building and Running httplib23 Multi-Standard Test Matrix
 echo (C++23 / C++20 / C++17 / C++14-11 Compatibility)
 echo ========================================================
 
+where python.exe >nul 2>nul
+if %errorlevel% equ 0 (
+    python.exe scripts\amalgamate.py --check
+    if %errorlevel% neq 0 (
+        echo [ERROR] Single-header amalgamation check failed!
+        exit /b %errorlevel%
+    )
+)
+
 where cl.exe >nul 2>nul
 if %errorlevel% neq 0 (
     if exist "C:\Program Files\Microsoft Visual Studio\18\Insiders\VC\Auxiliary\Build\vcvars64.bat" (
