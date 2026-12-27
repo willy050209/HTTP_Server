@@ -157,10 +157,15 @@ using source_location = compat::source_location;
 
 ---
 
-## 7. CI/CD 與跨平台品質驗證
+## 7. CI/CD、Fuzzing 與跨平台品質驗證
 
-透過 GitHub Actions [`.github/workflows/ci.yml`](file:///D:/program/C++/HTTP_Server/.github/workflows/ci.yml) 自動化構建矩陣：
-- **Windows**: MSVC 跨標準測試矩陣 (C++23, C++20, C++17, C++14/11，最高警告 `/W4 /WX`)。
-- **Linux**: GCC 13+ / Clang 16+（同時驗證 **epoll** 與 **io_uring** 雙引擎）。
-- **macOS**: AppleClang 15+（**kqueue** 引擎）。
-- 測試覆蓋全套單元測試、非同步 Logger 測試、API 文件測試與高併發壓力測試。
+透過 GitHub Actions [`.github/workflows/ci.yml`](file:///D:/P/CPP/HTTP_Server/.github/workflows/ci.yml) 自動化構建矩陣：
+- **Amalgamation Sync**: `python scripts/amalgamate.py --check` 確保 `src/detail/*.hpp` 與 `include/httplib23.hpp` 嚴格一致。
+- **Windows**: MSVC 四標準矩陣 (C++23/20/17/14，`/W4 /WX`) + CMake/Ninja CTest。
+- **Linux**: GCC/Clang 四標準矩陣（`epoll` & `io_uring`）+ Clang `ASan + UBSan + TSan` + 3 組 libFuzzer 目標。
+- **macOS**: AppleClang（`kqueue` 引擎）。
+
+### v2 核心架構升級重點
+- **Windows IOCP 生命週期與效能**：`OverlappedHeader`（避免 `CONTAINING_RECORD` UBSan UB）、`IoContext::owner` 參考計數防護、`CancelIoEx`、序列化 `write_queue`（支援部分寫入續傳）、32 槽位 `AcceptEx` 池、`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` 迭代式完成迴圈、`LPFN_TRANSMITFILE` 零拷貝傳輸、`SessionPool` 物件回收池。
+- **路由與日誌熱路徑**：路徑壓縮 Radix Tree（`match_views` 零堆積配置）、`is_transparent` `HeaderMap`、雙緩衝批次非同步 `Logger` 與 `thread_local` 每秒時間戳快取。
+- **Linux 追蹤 Issues**：`#3` (`writev`/`EPOLLOUT`)、`#7` (Multi-Reactor)、`#6` (`io_uring` Proactor)、`#4` (`sendfile` & Linux 基準壓測)。

@@ -14,9 +14,19 @@ httplib23::Server server;
 // 1. 啟動伺服器並監聽指定 IP 與 Port (返回 bool 表示啟動是否成功)
 bool is_started = server.listen("127.0.0.1", 8080);
 
-// 2. 優雅關閉伺服器 (Graceful Shutdown，自動清理執行緒池與 Sessions)
-server.stop();
+// 2. 優雅關閉伺服器 (預設最多等待 5,000 ms 排空進行中請求)
+server.stop(std::chrono::milliseconds(5000));
 ```
+
+### 1.1 安全性上限、背壓與雙棧監聽
+- 支援 IPv4 (`"127.0.0.1"`)、IPv6 (`"::1"`) 與雙棧 (`"::"`，自動啟用 `IPV6_V6ONLY = 0`)。
+- 透過 `server.set_limits(ServerLimits)` 可調整 `max_header_size` (64 KB)、`max_body_size` (10 MB)、`max_header_count` (100)、`max_uri_length` (8192)、`rx_buffer_shrink_threshold` (64 KB) 與 `max_connections` (10,000，超限自動回傳 `503`)。
+- 內建 CL+TE Request Smuggling 防護與衝突/非法 `Content-Length` 拒絕 (`400`)。
+
+### 1.2 SSE、WebSocket (RFC 6455) 與內建中介層
+- `server.Sse("/events", [](const Request&, SseWriter& sse) { sse.send_event("hi", "msg", "1"); });`（於 `ThreadPool` 執行，非同步 Chunked 輸出不阻塞 IOCP）。
+- `server.Ws("/ws", WebSocketCallbacks{...});`（自動處理 `101` 交握、遮罩解碼、自動 `Pong` 回應與 `Close` 交握）。
+- 內建中介層工廠：`make_cors_middleware(CorsOptions)`、`make_rate_limiter_middleware(RateLimitOptions)`（Token Bucket `429` + `Retry-After`）、`make_static_files_middleware(StaticFilesOptions)`（防路徑穿越、MIME、`HEAD`、`Range` 206/416、`TransmitFile`）。
 
 ---
 

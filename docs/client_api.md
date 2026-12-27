@@ -28,16 +28,15 @@ httplib23::Client client3("api.example.com", 443);
 
 ---
 
-## 2. 高韌性連線與漸進式退避重試 (Progressive Backoff Retry)
+## 2. Keep-Alive 連線池、逾時、IPv6 與智慧重試
 
-在微服務與高併發環境中，短暫的網路抖動或伺服器隊列等待容易導致連線失敗。`httplib23::Client` 內建自動重試機制：
-
-1. **雙軌位址解析**：
-   - **快速路徑 (`inet_pton`)**：直接將 IPv4 字串轉為二進位網路位址，零 DNS 查詢開銷。
-   - **域名解析 (`getaddrinfo`)**：當 `inet_pton` 未命中時自動啟用系統域名解析，並以 RAII 自動釋放記憶體。
-2. **漸進式指數退避重試 (Backoff Retry)**：
-   - 每次請求最多自動進行 **25 次重試**。
-   - 每次重試間隔為 `2 + attempt * 2` 毫秒（2ms ~ 50ms 漸進延遲），有效抵禦短暫的網路握手延遲，避免高併發下連線閃斷。
+`httplib23::Client`（v2）支援：
+1. **IPv6 與雙棧 URL**：支援 `http://[::1]:8080/api` 方括號格式，並透過 `getaddrinfo(AF_UNSPEC)` 自動嘗試解析位址。
+2. **Thread-Safe Keep-Alive 連線池**：預設重用閒置連線（可透過 `reused_connection_count()` 查詢），遇對端關閉之陳舊連線會自動透明重連一次。
+3. **可配置逾時 (`ClientOptions`)**：`set_connect_timeout`、`set_read_timeout`、`set_write_timeout`（預設皆為 `5000 ms`）。
+4. **完整 HTTP/1.1 回應框架**：精確支援 `Content-Length`、`Transfer-Encoding: chunked` 增量解碼與 `HEAD`/`204`/`304` 無 Body 回應。
+5. **智慧冪等指數退避重試**：預設 `max_retries = 3`；連線失敗前可重試，已送出後僅重試冪等方法（`GET`/`HEAD`/`PUT`/`DELETE`/`OPTIONS`），避免 `POST` 重複寫入（可透過 `set_retry_non_idempotent(true)` 覆寫）。
+6. **便捷方法擴充**：新增 `Head`、`Patch`、`Options`。
 
 ---
 

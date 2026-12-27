@@ -28,7 +28,16 @@ HTTP_Server/
 ├── example/
 │   └── multi_port_server.cpp # 多埠並行 HTTP 伺服器範例
 ├── src/
-│   └── test_runner.cpp      # 自動化綜合測試套件 (含 4 標準相容性與併發壓測)
+│   ├── detail/               # 15 個模組化標頭原始碼（Single Source of Truth）
+│   └── test_runner.cpp       # 自動化綜合測試套件 (含 4 標準相容性、P0-P2 與併發壓測)
+├── scripts/
+│   └── amalgamate.py         # 自動合併 src/detail/ → include/httplib23.hpp（支援 --check）
+├── fuzz/                     # 3 組 libFuzzer 目標 (HTTP Parser / Radix Router / URL+JSON)
+├── cmake/
+│   └── httplib23Config.cmake.in
+├── CMakeLists.txt            # 匯出 httplib23::httplib23 INTERFACE target (FetchContent/vcpkg)
+├── CMakePresets.json         # MSVC Release/Debug 與 Clang ASan/UBSan 預設組態
+├── build/                    # 所有編譯產物輸出目錄 (.gitignore 已忽略)
 ├── benchmark/               # 極限效能基準測試套件 (vs ASP.NET Core & FastAPI)
 │   ├── BENCHMARK_REPORT.md  # 基準測試完整分析報告
 │   ├── build_all.bat        # 一鍵構建所有受測伺服器

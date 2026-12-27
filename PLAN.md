@@ -105,6 +105,15 @@
 - [x] 14.2 全面更新 `docs/architecture.md`、`docs/server_api.md`、`docs/client_api.md`、`docs/openapi_scalar.md`、`docs/getting_started.md`、`README.md` 與 `PLAN.md`
 - [x] 14.3 通過 C++23、C++20、C++17、C++14/11 全標準自動化測試驗證
 
+### [x] Phase 15: v2 路線圖（P0–P3 Windows／跨平台實作與生態系建設）
+- [x] 15.1 建立 Linux 專屬與選配功能 GitHub Issues（`#2`–`#7`），建立新分支與 PR `#8`
+- [x] 15.2 模組化拆分 `src/detail/*.hpp`（15 個模組）＋ `scripts/amalgamate.py --check`
+- [x] 15.3 **P0 穩定性**：`OverlappedHeader`（UBSan 零違規）、`IoContext::owner`、`CancelIoEx`、序列化 `write_queue` 與部分寫入續傳
+- [x] 15.4 **P1 效能**：零配置壓縮 Radix Tree 路由、透明 `HeaderMap`、`AcceptEx` 連線池、`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`、`SessionPool`、Double-Buffered Batch Async Logger
+- [x] 15.5 **安全性與生產韌性**：CL+TE 防護、`ServerLimits`（414/431/413）、`rx_buffer` 高水位縮容、`503` 背壓、優雅排空 `stop(timeout)`、Swagger/Scalar XSS 跳脫、OpenAPI RFC 8259 JSON 驗證
+- [x] 15.6 **P2 HTTP/1.1 與串流**：Chunked 編解碼、`Expect: 100-continue`、`HEAD` 自動略過 Body、`Range` 206/416、`TransmitFile` 零拷貝、IPv6 雙棧、Client Keep-Alive 連線池/逾時/智慧重試、SSE、WebSocket RFC 6455、CORS/RateLimiter/StaticFiles 中介層
+- [x] 15.7 **P3 工程生態**：`CMakeLists.txt`、`CMakePresets.json`、3 組 libFuzzer 目標（各 50,000 runs 零崩潰）、CI Sanitizer 矩陣與 `benchmark/runner/bench_extended.cpp`
+
 ---
 
 ## 測試規劃與結果 (Test Results)
