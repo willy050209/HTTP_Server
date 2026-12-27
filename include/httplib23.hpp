@@ -1343,6 +1343,7 @@ struct Request {
     std::string body;
     std::map<std::string, std::string> query_params;
     std::unordered_map<std::string, std::string> path_params;
+    std::string remote_ip{};
 
     /// <summary>
     /// Finds a header value by key using transparent zero-allocation lookup on C++20+.
@@ -2472,15 +2473,16 @@ namespace httplib23 {
 // filepath: src/detail/session.hpp
 /**
  * @file session.hpp
- * @brief Per-connection HTTP session state machine, async write queue, and IOCP lifetime guards.
- *        每連線 HTTP Session 狀態機、非同步寫入佇列與 IOCP 生命週期防護結構。
+ * @brief Per-connection HTTP session state machine, SessionPool, async write queue,
+ *        and IOCP lifetime guards (AcceptEx / Read / Write).
+ *        每連線 HTTP Session 狀態機、SessionPool、非同步寫入佇列與 IOCP 生命週期防護結構。
  */
 
 
 namespace httplib23 {
 
 // ============================================================================
-// 8. Connection Session State Machine (Data-Race-Free & IOCP Lifetime Guarded)
+// 8. Connection Session State Machine & Object Pool
 // ============================================================================
 
 struct ConnectionSession;
@@ -2506,18 +2508,29 @@ struct WriteChunk {
 };
 
 #if defined(HTTPLIB23_PLATFORM_WINDOWS)
-enum class IOOperation : std::uint8_t { READ, WRITE };
-
-struct IoContext;
+enum class IOOperation : std::uint8_t { ACCEPT, READ, WRITE };
 
 /// <summary>
-/// Standard-layout wrapper placing WSAOVERLAPPED as the first member so pointer recovery
+/// Standard-layout header placing WSAOVERLAPPED as the first member so pointer recovery
 /// avoids WinSDK CONTAINING_RECORD null-pointer offset UB under UBSan.
-/// 標準佈局包裝結構，將 WSAOVERLAPPED 置於首位以完全避免 UBSan 下的 CONTAINING_RECORD 空指標偏移 UB。
+/// 標準佈局標頭，將 WSAOVERLAPPED 置於首位以避免 UBSan 下的 CONTAINING_RECORD 空指標偏移 UB。
 /// </summary>
 struct OverlappedHeader {
     WSAOVERLAPPED overlapped{};
-    IoContext* ctx{nullptr};
+    IOOperation op_type{IOOperation::READ};
+    void* ctx{nullptr};
+};
+
+/// <summary>
+/// Pre-allocated context for asynchronous AcceptEx operations supporting IPv4 and IPv6.
+/// 用於非同步 AcceptEx 操作之預配置上下文（同時支援 IPv4 與 IPv6）。
+/// </summary>
+struct AcceptContext {
+    static constexpr std::size_t ADDR_SLOT_SIZE = sizeof(sockaddr_storage) + 16;
+
+    OverlappedHeader ov{};
+    socket_t accept_socket{invalid_socket};
+    char addr_buf[2 * ADDR_SLOT_SIZE]{};
 };
 
 /// <summary>
@@ -2542,6 +2555,7 @@ using PerIoData = IoContext;
 struct ConnectionSession {
     socket_t socket{invalid_socket};
     std::string rx_buffer{};
+    std::string remote_ip{};
     std::atomic<std::int64_t> last_active_ms{
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()
@@ -2563,7 +2577,42 @@ struct ConnectionSession {
     IoContext read_io{};
     IoContext write_io{};
     std::atomic<bool> is_writing{false};
+    bool skip_iocp_on_success{false};
 #endif
+
+    /// <summary>
+    /// Resets transient session state so the object can be safely reused by SessionPool.
+    /// 重置連線狀態以供 SessionPool 安全重複使用。
+    /// </summary>
+    auto reset(const socket_t sock) noexcept -> void {
+        socket = sock;
+        rx_buffer.clear();
+        if (rx_buffer.capacity() > 64u * 1024u) {
+            std::string fresh;
+            fresh.reserve(4096);
+            rx_buffer.swap(fresh);
+        }
+        remote_ip.clear();
+        header_parsed = false;
+        content_length = 0;
+        header_length = 0;
+        keep_alive = true;
+        closed.store(false, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(write_mutex);
+            write_queue.clear();
+            write_in_progress = false;
+        }
+#if defined(HTTPLIB23_PLATFORM_WINDOWS)
+        is_writing.store(false, std::memory_order_relaxed);
+        skip_iocp_on_success = false;
+        read_io.socket = sock;
+        read_io.owner.reset();
+        write_io.socket = sock;
+        write_io.owner.reset();
+#endif
+        touch();
+    }
 
     /// <summary>
     /// Updates the session's last-active timestamp for idle timeout tracking.
@@ -2584,6 +2633,59 @@ struct ConnectionSession {
     /// </summary>
     COMPAT_NODISCARD auto get_last_active_ms() const noexcept -> std::int64_t {
         return last_active_ms.load(std::memory_order_relaxed);
+    }
+};
+
+/// <summary>
+/// Thread-safe reusable object pool for ConnectionSession instances to reduce heap contention.
+/// 執行緒安全之 ConnectionSession 物件池，降低高併發短連線下堆積配置爭搶。
+/// </summary>
+class SessionPool : public std::enable_shared_from_this<SessionPool> {
+private:
+    static constexpr std::size_t MAX_POOLED_SESSIONS = 1024;
+    std::mutex m_mutex{};
+    std::vector<std::unique_ptr<ConnectionSession>> m_free_list{};
+
+public:
+    SessionPool() = default;
+
+    /// <summary>
+    /// Acquires a reset ConnectionSession wrapped in a recycling std::shared_ptr.
+    /// 取得已重置的 ConnectionSession，於最後一個參考釋放時自動歸還物件池。
+    /// </summary>
+    COMPAT_NODISCARD auto acquire(const socket_t sock) -> std::shared_ptr<ConnectionSession> {
+        std::unique_ptr<ConnectionSession> session;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (!m_free_list.empty()) {
+                session = std::move(m_free_list.back());
+                m_free_list.pop_back();
+            }
+        }
+        if (!session) {
+            session = std::make_unique<ConnectionSession>();
+            session->rx_buffer.reserve(4096);
+        }
+        session->reset(sock);
+
+        std::weak_ptr<SessionPool> weak_pool(shared_from_this());
+        auto recycler = [weak_pool](ConnectionSession* raw) noexcept {
+            std::unique_ptr<ConnectionSession> owned(raw);
+            if (auto pool = weak_pool.lock()) {
+                pool->release(std::move(owned));
+            }
+        };
+        return std::shared_ptr<ConnectionSession>(session.release(), recycler);
+    }
+
+private:
+    auto release(std::unique_ptr<ConnectionSession> session) noexcept -> void {
+        if (!session) return;
+        session->reset(invalid_socket);
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_free_list.size() < MAX_POOLED_SESSIONS) {
+            m_free_list.push_back(std::move(session));
+        }
     }
 };
 
@@ -2622,12 +2724,18 @@ private:
 
     std::mutex m_session_mutex;
     std::unordered_map<socket_t, std::shared_ptr<ConnectionSession>> m_sessions;
+    std::shared_ptr<SessionPool> m_session_pool{std::make_shared<SessionPool>()};
 
 #if defined(HTTPLIB23_PLATFORM_WINDOWS)
+    static constexpr std::size_t ACCEPT_POOL_SIZE = 32;
     HANDLE m_iocp{INVALID_HANDLE_VALUE};
     std::vector<std::thread> m_iocp_threads{};
     std::atomic<std::size_t> m_pending_io{0};
     std::atomic<bool> m_iocp_draining{false};
+    int m_listen_family{AF_INET};
+    LPFN_ACCEPTEX m_fn_accept_ex{nullptr};
+    LPFN_GETACCEPTEXSOCKADDRS m_fn_get_accept_ex_sockaddrs{nullptr};
+    std::vector<std::unique_ptr<AcceptContext>> m_accept_pool{};
 #else
     std::unique_ptr<detail::IOMultiplexer> m_multiplexer;
     std::thread m_poll_thread;
@@ -2764,17 +2872,46 @@ public:
 #if defined(HTTPLIB23_PLATFORM_WINDOWS)
         m_iocp_draining.store(false, std::memory_order_release);
         m_pending_io.store(0, std::memory_order_release);
+        m_listen_family = AF_INET;
 #endif
         m_pool = std::make_unique<ThreadPool>();
+
+#if defined(HTTPLIB23_PLATFORM_WINDOWS)
+        if (!load_accept_extensions()) {
+            m_running = false;
+            close_socket(m_listen_socket);
+            m_listen_socket = invalid_socket;
+            CloseHandle(m_iocp);
+            m_iocp = INVALID_HANDLE_VALUE;
+            return false;
+        }
+        if (CreateIoCompletionPort(reinterpret_cast<HANDLE>(m_listen_socket), m_iocp, static_cast<ULONG_PTR>(m_listen_socket), 0) == NULL) {
+            m_running = false;
+            close_socket(m_listen_socket);
+            m_listen_socket = invalid_socket;
+            CloseHandle(m_iocp);
+            m_iocp = INVALID_HANDLE_VALUE;
+            return false;
+        }
 
         const size_t thread_count = std::max<size_t>(2, std::thread::hardware_concurrency());
         for (size_t i = 0; i < thread_count; ++i) {
             m_iocp_threads.emplace_back([this]() { iocp_worker_loop(); });
         }
 
-        m_accept_thread = std::thread([this]() { accept_loop(); });
+        // Pre-post AcceptEx pool to eliminate dedicated blocking accept thread.
+        // 預先投遞 AcceptEx 連線池以消除阻塞式 accept 執行緒。
+        m_accept_pool.clear();
+        m_accept_pool.reserve(ACCEPT_POOL_SIZE);
+        for (std::size_t i = 0; i < ACCEPT_POOL_SIZE; ++i) {
+            auto ctx = std::make_unique<AcceptContext>();
+            post_accept(ctx.get());
+            m_accept_pool.push_back(std::move(ctx));
+        }
+
         m_watchdog_thread = std::thread([this]() { timeout_watchdog_loop(); });
         return true;
+#endif
 #else
         m_listen_socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (m_listen_socket == invalid_socket) return false;
@@ -2872,6 +3009,16 @@ public:
         }
         m_iocp_threads.clear();
 
+        // Free AcceptEx contexts only after all IOCP workers have exited.
+        // 待所有 IOCP 工作執行緒結束後才釋放 AcceptEx 上下文。
+        for (auto& ctx : m_accept_pool) {
+            if (ctx && ctx->accept_socket != invalid_socket) {
+                close_socket(ctx->accept_socket);
+                ctx->accept_socket = invalid_socket;
+            }
+        }
+        m_accept_pool.clear();
+
         if (m_iocp != INVALID_HANDLE_VALUE) {
             CloseHandle(m_iocp);
             m_iocp = INVALID_HANDLE_VALUE;
@@ -2886,139 +3033,367 @@ public:
 
 private:
 #if defined(HTTPLIB23_PLATFORM_WINDOWS)
-    void accept_loop() noexcept {
-        while (m_running) {
-            sockaddr_in client_addr{};
-            int32_t addr_len = sizeof(client_addr);
-            const socket_t client_socket = accept(m_listen_socket, reinterpret_cast<sockaddr*>(&client_addr), &addr_len);
-            if (client_socket == invalid_socket) {
-                if (!m_running) break;
-                continue;
+    auto load_accept_extensions() noexcept -> bool {
+        GUID accept_ex_guid = WSAID_ACCEPTEX;
+        DWORD bytes = 0;
+        if (::WSAIoctl(m_listen_socket, SIO_GET_EXTENSION_FUNCTION_POINTER,
+                       &accept_ex_guid, sizeof(accept_ex_guid),
+                       &m_fn_accept_ex, sizeof(m_fn_accept_ex),
+                       &bytes, NULL, NULL) == SOCKET_ERROR || !m_fn_accept_ex) {
+            return false;
+        }
+        GUID addrs_guid = WSAID_GETACCEPTEXSOCKADDRS;
+        if (::WSAIoctl(m_listen_socket, SIO_GET_EXTENSION_FUNCTION_POINTER,
+                       &addrs_guid, sizeof(addrs_guid),
+                       &m_fn_get_accept_ex_sockaddrs, sizeof(m_fn_get_accept_ex_sockaddrs),
+                       &bytes, NULL, NULL) == SOCKET_ERROR || !m_fn_get_accept_ex_sockaddrs) {
+            return false;
+        }
+        return true;
+    }
+
+    static auto format_sockaddr_ip(const sockaddr* addr) -> std::string {
+        if (!addr) return "";
+        char ip_buf[INET6_ADDRSTRLEN]{};
+        if (addr->sa_family == AF_INET) {
+            const auto* s4 = reinterpret_cast<const sockaddr_in*>(addr);
+            if (::inet_ntop(AF_INET, &s4->sin_addr, ip_buf, sizeof(ip_buf))) {
+                return std::string(ip_buf);
             }
-
-            int nodelay = 1;
-            ::setsockopt(client_socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-
-            auto session = std::make_shared<ConnectionSession>();
-            session->socket = client_socket;
-            session->keep_alive = true;
-            session->rx_buffer.reserve(4096);
-
-            ZeroMemory(&session->read_io.ov.overlapped, sizeof(OVERLAPPED));
-            session->read_io.ov.ctx = &session->read_io;
-            session->read_io.op_type = IOOperation::READ;
-            session->read_io.socket = client_socket;
-            session->read_io.wsa_bufs[0].buf = session->read_io.buffer;
-            session->read_io.wsa_bufs[0].len = sizeof(session->read_io.buffer);
-
-            ZeroMemory(&session->write_io.ov.overlapped, sizeof(OVERLAPPED));
-            session->write_io.ov.ctx = &session->write_io;
-            session->write_io.op_type = IOOperation::WRITE;
-            session->write_io.socket = client_socket;
-
-            if (CreateIoCompletionPort(reinterpret_cast<HANDLE>(client_socket), m_iocp, static_cast<ULONG_PTR>(client_socket), 0) == NULL) {
-                close_socket(client_socket);
-                continue;
+        } else if (addr->sa_family == AF_INET6) {
+            const auto* s6 = reinterpret_cast<const sockaddr_in6*>(addr);
+            if (::inet_ntop(AF_INET6, &s6->sin6_addr, ip_buf, sizeof(ip_buf))) {
+                return std::string(ip_buf);
             }
+        }
+        return "";
+    }
 
-            {
-                std::lock_guard<std::mutex> lock(m_session_mutex);
-                m_sessions[client_socket] = session;
-            }
+    auto post_accept(AcceptContext* ctx) noexcept -> void {
+        if (!ctx || !m_running.load(std::memory_order_acquire) || m_listen_socket == invalid_socket) return;
 
-            post_read(session);
+        const socket_t accept_sock = ::WSASocketW(m_listen_family, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
+        if (accept_sock == invalid_socket) return;
+
+        ZeroMemory(&ctx->ov.overlapped, sizeof(OVERLAPPED));
+        ctx->ov.op_type = IOOperation::ACCEPT;
+        ctx->ov.ctx = ctx;
+        ctx->accept_socket = accept_sock;
+        m_pending_io.fetch_add(1, std::memory_order_acq_rel);
+
+        DWORD bytes_received = 0;
+        const DWORD addr_len = static_cast<DWORD>(AcceptContext::ADDR_SLOT_SIZE);
+        const BOOL ok = m_fn_accept_ex(
+            m_listen_socket,
+            accept_sock,
+            ctx->addr_buf,
+            0,
+            addr_len,
+            addr_len,
+            &bytes_received,
+            &ctx->ov.overlapped
+        );
+
+        if (!ok && ::WSAGetLastError() != ERROR_IO_PENDING) {
+            m_pending_io.fetch_sub(1, std::memory_order_acq_rel);
+            close_socket(accept_sock);
+            ctx->accept_socket = invalid_socket;
         }
     }
 
-    auto post_read(const std::shared_ptr<ConnectionSession>& session) noexcept -> void {
-        if (!session || session->closed.load(std::memory_order_acquire)) return;
+    auto handle_accept_completion(AcceptContext* ctx, const BOOL result) noexcept -> void {
+        const socket_t client_socket = ctx->accept_socket;
+        ctx->accept_socket = invalid_socket;
 
-        ZeroMemory(&session->read_io.ov.overlapped, sizeof(OVERLAPPED));
+        std::string remote_ip;
+        if (result && m_running.load(std::memory_order_acquire) && client_socket != invalid_socket) {
+            sockaddr* local_addr = nullptr;
+            sockaddr* remote_addr = nullptr;
+            int local_len = 0;
+            int remote_len = 0;
+            const DWORD slot = static_cast<DWORD>(AcceptContext::ADDR_SLOT_SIZE);
+            m_fn_get_accept_ex_sockaddrs(ctx->addr_buf, 0, slot, slot, &local_addr, &local_len, &remote_addr, &remote_len);
+            remote_ip = format_sockaddr_ip(remote_addr);
+        }
+
+        // Re-post AcceptEx immediately to keep the accept pipeline full.
+        // 立即重新投遞 AcceptEx 以維持高併發連線接收管線飽滿。
+        if (m_running.load(std::memory_order_acquire)) {
+            post_accept(ctx);
+        }
+
+        if (!result || !m_running.load(std::memory_order_acquire) || client_socket == invalid_socket) {
+            if (client_socket != invalid_socket) {
+                close_socket(client_socket);
+            }
+            return;
+        }
+
+        ::setsockopt(client_socket, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
+                     reinterpret_cast<const char*>(&m_listen_socket), sizeof(m_listen_socket));
+        int nodelay = 1;
+        ::setsockopt(client_socket, IPPROTO_TCP, TCP_NODELAY,
+                     reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+
+        if (CreateIoCompletionPort(reinterpret_cast<HANDLE>(client_socket), m_iocp,
+                                   static_cast<ULONG_PTR>(client_socket), 0) == NULL) {
+            close_socket(client_socket);
+            return;
+        }
+
+        auto session = m_session_pool->acquire(client_socket);
+        session->remote_ip = std::move(remote_ip);
+
+        // Skip IOCP queue wake-up when WSARecv/WSASend completes synchronously.
+        // 當 WSARecv/WSASend 同步完成時略過 IOCP 佇列喚醒以降低執行緒切換成本。
+        if (::SetFileCompletionNotificationModes(
+                reinterpret_cast<HANDLE>(client_socket),
+                FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE) != 0) {
+            session->skip_iocp_on_success = true;
+        }
+
+        session->read_io.ov.op_type = IOOperation::READ;
         session->read_io.ov.ctx = &session->read_io;
         session->read_io.op_type = IOOperation::READ;
-        session->read_io.socket = session->socket;
+        session->read_io.socket = client_socket;
         session->read_io.wsa_bufs[0].buf = session->read_io.buffer;
         session->read_io.wsa_bufs[0].len = static_cast<ULONG>(sizeof(session->read_io.buffer));
-        session->read_io.owner = session;
-        m_pending_io.fetch_add(1, std::memory_order_acq_rel);
 
-        DWORD flags = 0;
-        DWORD bytes_recv = 0;
-        if (WSARecv(session->socket, &session->read_io.wsa_bufs[0], 1, &bytes_recv, &flags, &session->read_io.ov.overlapped, NULL) == SOCKET_ERROR) {
-            if (WSAGetLastError() != ERROR_IO_PENDING) {
+        session->write_io.ov.op_type = IOOperation::WRITE;
+        session->write_io.ov.ctx = &session->write_io;
+        session->write_io.op_type = IOOperation::WRITE;
+        session->write_io.socket = client_socket;
+
+        {
+            std::lock_guard<std::mutex> lock(m_session_mutex);
+            m_sessions[client_socket] = session;
+        }
+
+        post_read_loop(session);
+    }
+
+    // Iterative read processor returning true if the session should keep reading.
+    // 迭代式讀取處理器；若連線應繼續讀取則回傳 true。
+    auto process_read_bytes(const std::shared_ptr<ConnectionSession>& session, const char* data, const std::size_t len) noexcept -> bool {
+        session->touch();
+        session->rx_buffer.append(data, len);
+
+        bool should_disconnect = false;
+        while (true) {
+            const string_view rx_sv(session->rx_buffer);
+
+            if (!session->header_parsed) {
+                const std::size_t header_end = rx_sv.find("\r\n\r\n");
+                if (header_end != string_view::npos) {
+                    session->header_length = header_end + 4;
+                    session->header_parsed = true;
+                    const string_view header_sv = rx_sv.substr(0, header_end);
+                    session->content_length = parse_content_length(header_sv);
+                    session->keep_alive = parse_keep_alive(header_sv);
+
+                    if (session->content_length > MAX_BODY_SIZE || session->header_length > MAX_HEADER_SIZE) {
+                        send_error_response(session, 413, "Payload Too Large", true);
+                        should_disconnect = true;
+                        break;
+                    }
+                } else {
+                    if (session->rx_buffer.size() > MAX_HEADER_SIZE) {
+                        send_error_response(session, 413, "Header Size Exceeds Limit", true);
+                        should_disconnect = true;
+                    }
+                    break;
+                }
+            }
+
+            if (session->header_parsed) {
+                const std::size_t total_expected = session->header_length + session->content_length;
+                if (session->rx_buffer.size() >= total_expected) {
+                    std::string full_request = session->rx_buffer.substr(0, total_expected);
+                    session->rx_buffer.erase(0, total_expected);
+                    const bool keep = session->keep_alive;
+                    session->header_parsed = false;
+                    session->content_length = 0;
+                    session->header_length = 0;
+
+                    handle_http_request(session, full_request, keep);
+                    if (!keep) {
+                        should_disconnect = true;
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        return !should_disconnect;
+    }
+
+    // Iterative WSARecv loop handling FILE_SKIP_COMPLETION_PORT_ON_SUCCESS without recursion.
+    // 迭代式 WSARecv 迴圈，無遞迴處理 FILE_SKIP_COMPLETION_PORT_ON_SUCCESS 同步完成。
+    auto post_read_loop(const std::shared_ptr<ConnectionSession>& session) noexcept -> void {
+        while (session && !session->closed.load(std::memory_order_acquire)) {
+            ZeroMemory(&session->read_io.ov.overlapped, sizeof(OVERLAPPED));
+            session->read_io.ov.op_type = IOOperation::READ;
+            session->read_io.ov.ctx = &session->read_io;
+            session->read_io.op_type = IOOperation::READ;
+            session->read_io.socket = session->socket;
+            session->read_io.wsa_bufs[0].buf = session->read_io.buffer;
+            session->read_io.wsa_bufs[0].len = static_cast<ULONG>(sizeof(session->read_io.buffer));
+            session->read_io.owner = session;
+            m_pending_io.fetch_add(1, std::memory_order_acq_rel);
+
+            DWORD flags = 0;
+            DWORD bytes_recv = 0;
+            const int rc = WSARecv(session->socket, &session->read_io.wsa_bufs[0], 1, &bytes_recv, &flags, &session->read_io.ov.overlapped, NULL);
+            if (rc == SOCKET_ERROR) {
+                if (WSAGetLastError() == ERROR_IO_PENDING) {
+                    return; // IOCP will deliver completion.
+                }
                 auto release = std::move(session->read_io.owner);
                 (void)release;
                 m_pending_io.fetch_sub(1, std::memory_order_acq_rel);
                 remove_session(session->socket);
+                return;
+            }
+
+            if (!session->skip_iocp_on_success) {
+                return; // IOCP will still deliver completion packet.
+            }
+
+            // Completed synchronously and skipped IOCP queue.
+            auto release = std::move(session->read_io.owner);
+            (void)release;
+            m_pending_io.fetch_sub(1, std::memory_order_acq_rel);
+            if (bytes_recv == 0 || session->closed.load(std::memory_order_acquire)) {
+                remove_session(session->socket);
+                return;
+            }
+            if (!process_read_bytes(session, session->read_io.buffer, static_cast<std::size_t>(bytes_recv))) {
+                return;
             }
         }
     }
 
-    auto issue_front_write_locked(const std::shared_ptr<ConnectionSession>& session) noexcept -> bool {
-        if (session->closed.load(std::memory_order_acquire) || session->write_queue.empty()) {
-            session->write_in_progress = false;
-            session->is_writing.store(false, std::memory_order_release);
-            return false;
-        }
-
-        WriteChunk& front = session->write_queue.front();
-        // Cap each WSASend buffer slice to 16 MB to fit ULONG safely.
-        // 單次 WSASend 切片上限 16 MB，確保不超過 ULONG 範圍。
-        static constexpr std::size_t MAX_WSASEND_SLICE = 16u * 1024u * 1024u;
-        DWORD buf_count = 0;
-
+    static auto advance_write_chunk(WriteChunk& front, std::size_t remaining) noexcept -> void {
         if (front.header_offset < front.header.size()) {
-            const std::size_t rem = front.header.size() - front.header_offset;
-            const std::size_t len = (rem > MAX_WSASEND_SLICE) ? MAX_WSASEND_SLICE : rem;
-            session->write_io.wsa_bufs[buf_count].buf = const_cast<char*>(front.header.data() + front.header_offset);
-            session->write_io.wsa_bufs[buf_count].len = static_cast<ULONG>(len);
-            ++buf_count;
+            const std::size_t h_rem = front.header.size() - front.header_offset;
+            const std::size_t consumed = (remaining < h_rem) ? remaining : h_rem;
+            front.header_offset += consumed;
+            remaining -= consumed;
         }
-
-        if (front.body_offset < front.body.size() && buf_count < 2) {
-            const std::size_t rem = front.body.size() - front.body_offset;
-            const std::size_t len = (rem > MAX_WSASEND_SLICE) ? MAX_WSASEND_SLICE : rem;
-            session->write_io.wsa_bufs[buf_count].buf = const_cast<char*>(front.body.data() + front.body_offset);
-            session->write_io.wsa_bufs[buf_count].len = static_cast<ULONG>(len);
-            ++buf_count;
+        if (remaining > 0 && front.body_offset < front.body.size()) {
+            const std::size_t b_rem = front.body.size() - front.body_offset;
+            const std::size_t consumed = (remaining < b_rem) ? remaining : b_rem;
+            front.body_offset += consumed;
         }
+    }
 
-        if (buf_count == 0) {
-            session->write_queue.pop_front();
-            if (session->write_queue.empty()) {
+    // Iterative WSASend driver returning (need_close, write_error).
+    // 迭代式 WSASend 驅動器，回傳 (need_close, write_error)。
+    auto issue_write_loop_locked(const std::shared_ptr<ConnectionSession>& session, bool& out_need_close, bool& out_write_error) noexcept -> void {
+        out_need_close = false;
+        out_write_error = false;
+        static constexpr std::size_t MAX_WSASEND_SLICE = 16u * 1024u * 1024u;
+
+        while (true) {
+            if (session->closed.load(std::memory_order_acquire) || session->write_queue.empty()) {
                 session->write_in_progress = false;
                 session->is_writing.store(false, std::memory_order_release);
-                return false;
+                return;
             }
-            return issue_front_write_locked(session);
-        }
 
-        ZeroMemory(&session->write_io.ov.overlapped, sizeof(OVERLAPPED));
-        session->write_io.ov.ctx = &session->write_io;
-        session->write_io.op_type = IOOperation::WRITE;
-        session->write_io.socket = session->socket;
-        session->write_io.owner = session;
-        m_pending_io.fetch_add(1, std::memory_order_acq_rel);
+            WriteChunk& front = session->write_queue.front();
+            DWORD buf_count = 0;
 
-        DWORD bytes_sent = 0;
-        if (WSASend(session->socket, session->write_io.wsa_bufs, buf_count, &bytes_sent, 0, &session->write_io.ov.overlapped, NULL) == SOCKET_ERROR) {
-            if (WSAGetLastError() != ERROR_IO_PENDING) {
+            if (front.header_offset < front.header.size()) {
+                const std::size_t rem = front.header.size() - front.header_offset;
+                const std::size_t len = (rem > MAX_WSASEND_SLICE) ? MAX_WSASEND_SLICE : rem;
+                session->write_io.wsa_bufs[buf_count].buf = const_cast<char*>(front.header.data() + front.header_offset);
+                session->write_io.wsa_bufs[buf_count].len = static_cast<ULONG>(len);
+                ++buf_count;
+            }
+
+            if (front.body_offset < front.body.size() && buf_count < 2) {
+                const std::size_t rem = front.body.size() - front.body_offset;
+                const std::size_t len = (rem > MAX_WSASEND_SLICE) ? MAX_WSASEND_SLICE : rem;
+                session->write_io.wsa_bufs[buf_count].buf = const_cast<char*>(front.body.data() + front.body_offset);
+                session->write_io.wsa_bufs[buf_count].len = static_cast<ULONG>(len);
+                ++buf_count;
+            }
+
+            if (buf_count == 0) {
+                const bool close_after = front.close_after;
+                session->write_queue.pop_front();
+                if (close_after) {
+                    session->write_queue.clear();
+                    session->write_in_progress = false;
+                    session->is_writing.store(false, std::memory_order_release);
+                    out_need_close = true;
+                    return;
+                }
+                continue;
+            }
+
+            ZeroMemory(&session->write_io.ov.overlapped, sizeof(OVERLAPPED));
+            session->write_io.ov.op_type = IOOperation::WRITE;
+            session->write_io.ov.ctx = &session->write_io;
+            session->write_io.op_type = IOOperation::WRITE;
+            session->write_io.socket = session->socket;
+            session->write_io.owner = session;
+            m_pending_io.fetch_add(1, std::memory_order_acq_rel);
+
+            DWORD bytes_sent = 0;
+            const int rc = WSASend(session->socket, session->write_io.wsa_bufs, buf_count, &bytes_sent, 0, &session->write_io.ov.overlapped, NULL);
+            if (rc == SOCKET_ERROR) {
+                if (WSAGetLastError() == ERROR_IO_PENDING) {
+                    return;
+                }
                 auto release = std::move(session->write_io.owner);
                 (void)release;
                 m_pending_io.fetch_sub(1, std::memory_order_acq_rel);
                 session->write_queue.clear();
                 session->write_in_progress = false;
                 session->is_writing.store(false, std::memory_order_release);
-                return false;
+                out_write_error = true;
+                return;
+            }
+
+            if (!session->skip_iocp_on_success) {
+                return;
+            }
+
+            // Completed synchronously and skipped IOCP queue.
+            auto release = std::move(session->write_io.owner);
+            (void)release;
+            m_pending_io.fetch_sub(1, std::memory_order_acq_rel);
+            if (bytes_sent == 0) {
+                session->write_queue.clear();
+                session->write_in_progress = false;
+                session->is_writing.store(false, std::memory_order_release);
+                out_write_error = true;
+                return;
+            }
+
+            advance_write_chunk(front, static_cast<std::size_t>(bytes_sent));
+            if (front.is_complete()) {
+                const bool close_after = front.close_after;
+                session->write_queue.pop_front();
+                if (close_after) {
+                    session->write_queue.clear();
+                    session->write_in_progress = false;
+                    session->is_writing.store(false, std::memory_order_release);
+                    out_need_close = true;
+                    return;
+                }
             }
         }
-        return true;
     }
 
     auto enqueue_write(const std::shared_ptr<ConnectionSession>& session, WriteChunk chunk) noexcept -> void {
         if (!session || session->closed.load(std::memory_order_acquire)) return;
 
-        bool failed = false;
+        bool need_close = false;
+        bool write_error = false;
         {
             std::lock_guard<std::mutex> lock(session->write_mutex);
             if (session->closed.load(std::memory_order_acquire)) return;
@@ -3026,13 +3401,14 @@ private:
             if (!session->write_in_progress) {
                 session->write_in_progress = true;
                 session->is_writing.store(true, std::memory_order_release);
-                if (!issue_front_write_locked(session)) {
-                    failed = true;
-                }
+                issue_write_loop_locked(session, need_close, write_error);
             }
         }
 
-        if (failed) {
+        if (need_close) {
+            ::shutdown(session->socket, SD_SEND);
+            remove_session(session->socket);
+        } else if (write_error) {
             remove_session(session->socket);
         }
     }
@@ -3248,11 +3624,18 @@ private:
                 continue;
             }
 
-            // Reclaim ownership ref via standard-layout OverlappedHeader (UBSan-clean, zero CONTAINING_RECORD UB).
-            // 透過標準佈局 OverlappedHeader 立即收回擁有權參考（UBSan 零違規）。
-            IoContext* io_data = reinterpret_cast<OverlappedHeader*>(overlapped)->ctx;
-            std::shared_ptr<ConnectionSession> session = std::move(io_data->owner);
+            OverlappedHeader* hdr = reinterpret_cast<OverlappedHeader*>(overlapped);
             m_pending_io.fetch_sub(1, std::memory_order_acq_rel);
+
+            if (hdr->op_type == IOOperation::ACCEPT) {
+                handle_accept_completion(static_cast<AcceptContext*>(hdr->ctx), result);
+                continue;
+            }
+
+            // Reclaim ownership ref via standard-layout OverlappedHeader (UBSan-clean).
+            // 透過標準佈局 OverlappedHeader 立即收回擁有權參考（UBSan 零違規）。
+            IoContext* io_data = static_cast<IoContext*>(hdr->ctx);
+            std::shared_ptr<ConnectionSession> session = std::move(io_data->owner);
 
             if (!session) continue;
             const socket_t client_socket = io_data->socket;
@@ -3269,61 +3652,8 @@ private:
             }
 
             if (io_data->op_type == IOOperation::READ) {
-                session->touch();
-                session->rx_buffer.append(io_data->buffer, bytes_transferred);
-
-                bool should_disconnect = false;
-                while (true) {
-                    const string_view rx_sv(session->rx_buffer);
-
-                    if (!session->header_parsed) {
-                        const size_t header_end = rx_sv.find("\r\n\r\n");
-                        if (header_end != string_view::npos) {
-                            session->header_length = header_end + 4;
-                            session->header_parsed = true;
-                            const string_view header_sv = rx_sv.substr(0, header_end);
-                            session->content_length = parse_content_length(header_sv);
-                            session->keep_alive = parse_keep_alive(header_sv);
-
-                            if (session->content_length > MAX_BODY_SIZE || session->header_length > MAX_HEADER_SIZE) {
-                                send_error_response(session, 413, "Payload Too Large", true);
-                                should_disconnect = true;
-                                break;
-                            }
-                        } else {
-                            if (session->rx_buffer.size() > MAX_HEADER_SIZE) {
-                                send_error_response(session, 413, "Header Size Exceeds Limit", true);
-                                should_disconnect = true;
-                            }
-                            break;
-                        }
-                    }
-
-                    if (session->header_parsed) {
-                        const size_t total_expected = session->header_length + session->content_length;
-                        if (session->rx_buffer.size() >= total_expected) {
-                            std::string full_request = session->rx_buffer.substr(0, total_expected);
-                            session->rx_buffer.erase(0, total_expected);
-                            const bool keep = session->keep_alive;
-                            session->header_parsed = false;
-                            session->content_length = 0;
-                            session->header_length = 0;
-
-                            handle_http_request(session, full_request, keep);
-                            if (!keep) {
-                                should_disconnect = true;
-                                break;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                }
-
-                // Do NOT force-close here when close_after is queued; write completion will close after sending.
-                // 若回應已排入 close_after，不在此強制關閉；待寫入完成後再關閉連線。
-                if (!should_disconnect) {
-                    post_read(session);
+                if (process_read_bytes(session, io_data->buffer, static_cast<std::size_t>(bytes_transferred))) {
+                    post_read_loop(session);
                 }
             } else if (io_data->op_type == IOOperation::WRITE) {
                 bool need_close = false;
@@ -3335,27 +3665,8 @@ private:
                         session->is_writing.store(false, std::memory_order_release);
                     } else {
                         WriteChunk& front = session->write_queue.front();
-                        std::size_t remaining = static_cast<std::size_t>(bytes_transferred);
-
-                        if (front.header_offset < front.header.size()) {
-                            const std::size_t h_rem = front.header.size() - front.header_offset;
-                            const std::size_t consumed = (remaining < h_rem) ? remaining : h_rem;
-                            front.header_offset += consumed;
-                            remaining -= consumed;
-                        }
-                        if (remaining > 0 && front.body_offset < front.body.size()) {
-                            const std::size_t b_rem = front.body.size() - front.body_offset;
-                            const std::size_t consumed = (remaining < b_rem) ? remaining : b_rem;
-                            front.body_offset += consumed;
-                        }
-
-                        if (!front.is_complete()) {
-                            // Partial write: immediately continue sending remaining bytes.
-                            // 部分寫入：立即接續傳送剩餘位元組。
-                            if (!issue_front_write_locked(session)) {
-                                write_error = true;
-                            }
-                        } else {
+                        advance_write_chunk(front, static_cast<std::size_t>(bytes_transferred));
+                        if (front.is_complete()) {
                             const bool close_after = front.close_after;
                             session->write_queue.pop_front();
                             if (close_after) {
@@ -3364,13 +3675,13 @@ private:
                                 session->is_writing.store(false, std::memory_order_release);
                                 need_close = true;
                             } else if (!session->write_queue.empty()) {
-                                if (!issue_front_write_locked(session)) {
-                                    write_error = true;
-                                }
+                                issue_write_loop_locked(session, need_close, write_error);
                             } else {
                                 session->write_in_progress = false;
                                 session->is_writing.store(false, std::memory_order_release);
                             }
+                        } else {
+                            issue_write_loop_locked(session, need_close, write_error);
                         }
                     }
                 }
@@ -3468,6 +3779,7 @@ private:
     auto handle_http_request(const std::shared_ptr<ConnectionSession>& session, const std::string& request_str, const bool keep_alive_req) noexcept -> void {
         if (!session) return;
         Request req;
+        req.remote_ip = session->remote_ip;
         Response res;
 
         const string_view req_sv(request_str);

@@ -23,6 +23,7 @@ struct Request {
     std::string body;
     std::map<std::string, std::string> query_params;
     std::unordered_map<std::string, std::string> path_params;
+    std::string remote_ip{};
 
     /// <summary>
     /// Finds a header value by key using transparent zero-allocation lookup on C++20+.
