@@ -560,10 +560,27 @@ struct NetworkContext {
 // Security Limits & Constants
 // ============================================================================
 
-static constexpr size_t MAX_HEADER_SIZE = 64 * 1024;            // 64 KB Max Header Size
-static constexpr size_t MAX_BODY_SIZE = 10 * 1024 * 1024;       // 10 MB Max Body Size
-static constexpr size_t MAX_QUEUE_SIZE = 10000;                // Max Bounded Queue Size
-static constexpr std::chrono::seconds CONNECTION_TIMEOUT{15};  // 15s Slowloris Timeout
+static constexpr std::size_t MAX_HEADER_SIZE = 64 * 1024;             // 64 KB Max Header Size
+static constexpr std::size_t MAX_BODY_SIZE = 10 * 1024 * 1024;        // 10 MB Max Body Size
+static constexpr std::size_t MAX_HEADER_COUNT = 100;                  // Max HTTP Header Count
+static constexpr std::size_t MAX_URI_LENGTH = 8192;                   // 8 KB Max Request URI Length
+static constexpr std::size_t RX_BUFFER_SHRINK_THRESHOLD = 64 * 1024;  // 64 KB High-Watermark Shrink
+static constexpr std::size_t MAX_CONNECTIONS_DEFAULT = 10000;         // Default Max Active Connections
+static constexpr std::size_t MAX_QUEUE_SIZE = 10000;                  // Max Bounded Queue Size
+static constexpr std::chrono::seconds CONNECTION_TIMEOUT{15};         // 15s Slowloris Timeout
+
+/// <summary>
+/// Configurable security and resource limits enforced by httplib23::Server.
+/// httplib23::Server 執行之可配置安全性與資源限制參數。
+/// </summary>
+struct ServerLimits {
+    std::size_t max_header_size{MAX_HEADER_SIZE};
+    std::size_t max_body_size{MAX_BODY_SIZE};
+    std::size_t max_header_count{MAX_HEADER_COUNT};
+    std::size_t max_uri_length{MAX_URI_LENGTH};
+    std::size_t rx_buffer_shrink_threshold{RX_BUFFER_SHRINK_THRESHOLD};
+    std::size_t max_connections{MAX_CONNECTIONS_DEFAULT};
+};
 
 namespace compat {
 

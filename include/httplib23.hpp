@@ -688,10 +688,27 @@ struct NetworkContext {
 // Security Limits & Constants
 // ============================================================================
 
-static constexpr size_t MAX_HEADER_SIZE = 64 * 1024;            // 64 KB Max Header Size
-static constexpr size_t MAX_BODY_SIZE = 10 * 1024 * 1024;       // 10 MB Max Body Size
-static constexpr size_t MAX_QUEUE_SIZE = 10000;                // Max Bounded Queue Size
-static constexpr std::chrono::seconds CONNECTION_TIMEOUT{15};  // 15s Slowloris Timeout
+static constexpr std::size_t MAX_HEADER_SIZE = 64 * 1024;             // 64 KB Max Header Size
+static constexpr std::size_t MAX_BODY_SIZE = 10 * 1024 * 1024;        // 10 MB Max Body Size
+static constexpr std::size_t MAX_HEADER_COUNT = 100;                  // Max HTTP Header Count
+static constexpr std::size_t MAX_URI_LENGTH = 8192;                   // 8 KB Max Request URI Length
+static constexpr std::size_t RX_BUFFER_SHRINK_THRESHOLD = 64 * 1024;  // 64 KB High-Watermark Shrink
+static constexpr std::size_t MAX_CONNECTIONS_DEFAULT = 10000;         // Default Max Active Connections
+static constexpr std::size_t MAX_QUEUE_SIZE = 10000;                  // Max Bounded Queue Size
+static constexpr std::chrono::seconds CONNECTION_TIMEOUT{15};         // 15s Slowloris Timeout
+
+/// <summary>
+/// Configurable security and resource limits enforced by httplib23::Server.
+/// httplib23::Server 執行之可配置安全性與資源限制參數。
+/// </summary>
+struct ServerLimits {
+    std::size_t max_header_size{MAX_HEADER_SIZE};
+    std::size_t max_body_size{MAX_BODY_SIZE};
+    std::size_t max_header_count{MAX_HEADER_COUNT};
+    std::size_t max_uri_length{MAX_URI_LENGTH};
+    std::size_t rx_buffer_shrink_threshold{RX_BUFFER_SHRINK_THRESHOLD};
+    std::size_t max_connections{MAX_CONNECTIONS_DEFAULT};
+};
 
 namespace compat {
 
@@ -1064,6 +1081,358 @@ HTTPLIB23_NODISCARD inline std::string escape_json(const string_view str) {
                 break;
         }
     }
+    return out;
+}
+
+/// <summary>
+/// Escapes HTML special characters to prevent XSS in generated documentation pages.
+/// 跳脫 HTML 特殊字元以防止生成之文件頁面發生 XSS 攻擊。
+/// </summary>
+COMPAT_NODISCARD inline auto escape_html(const string_view str) -> std::string {
+    std::string out;
+    out.reserve(str.size() + 16);
+    for (std::size_t i = 0; i < str.size(); ++i) {
+        const char c = str[i];
+        switch (c) {
+            case '&':  out += "&amp;"; break;
+            case '<':  out += "&lt;"; break;
+            case '>':  out += "&gt;"; break;
+            case '"':  out += "&quot;"; break;
+            case '\'': out += "&#39;"; break;
+            default:   out.push_back(c); break;
+        }
+    }
+    return out;
+}
+
+/// <summary>
+/// Escapes a string for safe embedding inside a JavaScript quoted string literal.
+/// 跳脫字串以安全嵌入 JavaScript 引號字串常值中。
+/// </summary>
+COMPAT_NODISCARD inline auto escape_js_string(const string_view str) -> std::string {
+    std::string out;
+    out.reserve(str.size() + 16);
+    for (std::size_t i = 0; i < str.size(); ++i) {
+        const char c = str[i];
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '"':  out += "\\\""; break;
+            case '\'': out += "\\'"; break;
+            case '<':  out += "\\u003c"; break;
+            case '>':  out += "\\u003e"; break;
+            case '&':  out += "\\u0026"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (static_cast<std::uint8_t>(c) < 0x20) {
+                    out += format_hex_u4(static_cast<std::uint8_t>(c));
+                } else {
+                    out.push_back(c);
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+/// <summary>
+/// Lightweight RFC 8259 JSON syntax validator with bounded recursion depth.
+/// 具遞迴深度上限之輕量級 RFC 8259 JSON 語法驗證器。
+/// </summary>
+class JsonSyntaxValidator {
+private:
+    static constexpr std::size_t MAX_DEPTH = 64;
+    string_view m_s{};
+    std::size_t m_pos{0};
+
+    auto skip_ws() noexcept -> void {
+        while (m_pos < m_s.size()) {
+            const char c = m_s[m_pos];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                ++m_pos;
+            } else {
+                break;
+            }
+        }
+    }
+
+    COMPAT_NODISCARD auto parse_string() noexcept -> bool {
+        if (m_pos >= m_s.size() || m_s[m_pos] != '"') return false;
+        ++m_pos;
+        while (m_pos < m_s.size()) {
+            const unsigned char c = static_cast<unsigned char>(m_s[m_pos]);
+            if (c == '"') {
+                ++m_pos;
+                return true;
+            }
+            if (c < 0x20) return false;
+            if (c == '\\') {
+                ++m_pos;
+                if (m_pos >= m_s.size()) return false;
+                const char e = m_s[m_pos];
+                if (e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't') {
+                    ++m_pos;
+                } else if (e == 'u') {
+                    ++m_pos;
+                    if (m_pos + 4 > m_s.size()) return false;
+                    for (std::size_t k = 0; k < 4; ++k) {
+                        const unsigned char h = static_cast<unsigned char>(m_s[m_pos + k]);
+                        if (!std::isxdigit(h)) return false;
+                    }
+                    m_pos += 4;
+                } else {
+                    return false;
+                }
+            } else {
+                ++m_pos;
+            }
+        }
+        return false;
+    }
+
+    COMPAT_NODISCARD auto parse_number() noexcept -> bool {
+        if (m_pos < m_s.size() && m_s[m_pos] == '-') ++m_pos;
+        if (m_pos >= m_s.size()) return false;
+        if (m_s[m_pos] == '0') {
+            ++m_pos;
+        } else if (m_s[m_pos] >= '1' && m_s[m_pos] <= '9') {
+            while (m_pos < m_s.size() && m_s[m_pos] >= '0' && m_s[m_pos] <= '9') ++m_pos;
+        } else {
+            return false;
+        }
+        if (m_pos < m_s.size() && m_s[m_pos] == '.') {
+            ++m_pos;
+            if (m_pos >= m_s.size() || m_s[m_pos] < '0' || m_s[m_pos] > '9') return false;
+            while (m_pos < m_s.size() && m_s[m_pos] >= '0' && m_s[m_pos] <= '9') ++m_pos;
+        }
+        if (m_pos < m_s.size() && (m_s[m_pos] == 'e' || m_s[m_pos] == 'E')) {
+            ++m_pos;
+            if (m_pos < m_s.size() && (m_s[m_pos] == '+' || m_s[m_pos] == '-')) ++m_pos;
+            if (m_pos >= m_s.size() || m_s[m_pos] < '0' || m_s[m_pos] > '9') return false;
+            while (m_pos < m_s.size() && m_s[m_pos] >= '0' && m_s[m_pos] <= '9') ++m_pos;
+        }
+        return true;
+    }
+
+    COMPAT_NODISCARD auto parse_literal(const string_view lit) noexcept -> bool {
+        if (m_pos + lit.size() > m_s.size()) return false;
+        if (m_s.substr(m_pos, lit.size()) != lit) return false;
+        m_pos += lit.size();
+        return true;
+    }
+
+    COMPAT_NODISCARD auto parse_value(const std::size_t depth) noexcept -> bool {
+        if (depth > MAX_DEPTH) return false;
+        skip_ws();
+        if (m_pos >= m_s.size()) return false;
+        const char c = m_s[m_pos];
+        if (c == '{') return parse_object(depth + 1);
+        if (c == '[') return parse_array(depth + 1);
+        if (c == '"') return parse_string();
+        if (c == 't') return parse_literal("true");
+        if (c == 'f') return parse_literal("false");
+        if (c == 'n') return parse_literal("null");
+        if (c == '-' || (c >= '0' && c <= '9')) return parse_number();
+        return false;
+    }
+
+    COMPAT_NODISCARD auto parse_object(const std::size_t depth) noexcept -> bool {
+        ++m_pos; // '{'
+        skip_ws();
+        if (m_pos < m_s.size() && m_s[m_pos] == '}') {
+            ++m_pos;
+            return true;
+        }
+        while (true) {
+            skip_ws();
+            if (!parse_string()) return false;
+            skip_ws();
+            if (m_pos >= m_s.size() || m_s[m_pos] != ':') return false;
+            ++m_pos;
+            if (!parse_value(depth)) return false;
+            skip_ws();
+            if (m_pos >= m_s.size()) return false;
+            if (m_s[m_pos] == '}') {
+                ++m_pos;
+                return true;
+            }
+            if (m_s[m_pos] != ',') return false;
+            ++m_pos;
+        }
+    }
+
+    COMPAT_NODISCARD auto parse_array(const std::size_t depth) noexcept -> bool {
+        ++m_pos; // '['
+        skip_ws();
+        if (m_pos < m_s.size() && m_s[m_pos] == ']') {
+            ++m_pos;
+            return true;
+        }
+        while (true) {
+            if (!parse_value(depth)) return false;
+            skip_ws();
+            if (m_pos >= m_s.size()) return false;
+            if (m_s[m_pos] == ']') {
+                ++m_pos;
+                return true;
+            }
+            if (m_s[m_pos] != ',') return false;
+            ++m_pos;
+        }
+    }
+
+public:
+    explicit JsonSyntaxValidator(const string_view s) noexcept : m_s(s) {}
+
+    COMPAT_NODISCARD auto validate() noexcept -> bool {
+        if (!parse_value(0)) return false;
+        skip_ws();
+        return m_pos == m_s.size();
+    }
+};
+
+/// <summary>
+/// Validates whether the input view is syntactically valid RFC 8259 JSON.
+/// 驗證輸入視圖是否符合 RFC 8259 JSON 語法規範。
+/// </summary>
+COMPAT_NODISCARD inline auto validate_json_syntax(const string_view json_sv) noexcept -> bool {
+    JsonSyntaxValidator validator(json_sv);
+    return validator.validate();
+}
+
+/// <summary>
+/// Result of validating HTTP/1.1 request line and headers for framing and smuggling attacks.
+/// HTTP/1.1 請求列與標頭框架/夾帶攻擊驗證結果。
+/// </summary>
+struct HeaderInspectResult {
+    std::int32_t error_status{0}; // 0 = OK, otherwise 400 / 413 / 414 / 431
+    string_view error_message{};
+    std::size_t content_length{0};
+    bool has_content_length{false};
+    bool has_transfer_encoding{false};
+    bool is_chunked{false};
+    bool keep_alive{true};
+    bool expect_continue{false};
+    std::size_t header_count{0};
+};
+
+/// <summary>
+/// Validates request line URI length, header count, Content-Length conflicts, and CL+TE smuggling.
+/// 驗證請求列 URI 長度、標頭數量上限、重複衝突之 Content-Length 與 CL+TE 請求夾帶攻擊。
+/// </summary>
+COMPAT_NODISCARD inline auto inspect_request_headers(
+    const string_view header_sv,
+    const ServerLimits& limits
+) noexcept -> HeaderInspectResult {
+    HeaderInspectResult out{};
+
+    const std::size_t req_line_end = header_sv.find("\r\n");
+    const string_view req_line = (req_line_end == string_view::npos) ? header_sv : header_sv.substr(0, req_line_end);
+
+    const std::size_t sp1 = req_line.find(' ');
+    if (sp1 == string_view::npos) {
+        out.error_status = 400;
+        out.error_message = "Malformed Request Line";
+        return out;
+    }
+    const std::size_t sp2 = req_line.find(' ', sp1 + 1);
+    if (sp2 == string_view::npos) {
+        out.error_status = 400;
+        out.error_message = "Malformed Request Line";
+        return out;
+    }
+    const string_view target = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
+    if (target.size() > limits.max_uri_length) {
+        out.error_status = 414;
+        out.error_message = "URI Too Long";
+        return out;
+    }
+
+    if (req_line_end == string_view::npos) return out;
+    std::size_t pos = req_line_end + 2;
+    while (pos < header_sv.size()) {
+        std::size_t line_end = header_sv.find("\r\n", pos);
+        if (line_end == string_view::npos) line_end = header_sv.size();
+        const string_view line = header_sv.substr(pos, line_end - pos);
+        pos = (line_end == header_sv.size()) ? header_sv.size() : (line_end + 2);
+        if (line.empty()) continue;
+
+        ++out.header_count;
+        if (out.header_count > limits.max_header_count) {
+            out.error_status = 431;
+            out.error_message = "Request Header Fields Too Large";
+            return out;
+        }
+
+        const std::size_t colon = line.find(':');
+        if (colon == string_view::npos) {
+            out.error_status = 400;
+            out.error_message = "Malformed Header Line";
+            return out;
+        }
+        const string_view key = trim(line.substr(0, colon));
+        const string_view val = trim(line.substr(colon + 1));
+
+        if (CaseInsensitiveCompare{}(key, "Content-Length")) {
+            if (val.empty()) {
+                out.error_status = 400;
+                out.error_message = "Invalid Content-Length";
+                return out;
+            }
+            for (std::size_t k = 0; k < val.size(); ++k) {
+                if (val[k] < '0' || val[k] > '9') {
+                    out.error_status = 400;
+                    out.error_message = "Invalid Content-Length";
+                    return out;
+                }
+            }
+            std::size_t parsed_len = 0;
+            const auto res = compat::from_chars(val.data(), val.data() + val.size(), parsed_len);
+            if (res.ec != std::errc{} || res.ptr != val.data() + val.size()) {
+                out.error_status = 400;
+                out.error_message = "Invalid Content-Length";
+                return out;
+            }
+            if (out.has_content_length && out.content_length != parsed_len) {
+                out.error_status = 400;
+                out.error_message = "Conflicting Content-Length Headers";
+                return out;
+            }
+            out.has_content_length = true;
+            out.content_length = parsed_len;
+        } else if (CaseInsensitiveCompare{}(key, "Transfer-Encoding")) {
+            out.has_transfer_encoding = true;
+            if (val.find("chunked") != string_view::npos || val.find("CHUNKED") != string_view::npos) {
+                out.is_chunked = true;
+            }
+        } else if (CaseInsensitiveCompare{}(key, "Connection")) {
+            if (CaseInsensitiveCompare{}(val, "close")) {
+                out.keep_alive = false;
+            } else if (CaseInsensitiveCompare{}(val, "keep-alive")) {
+                out.keep_alive = true;
+            }
+        } else if (CaseInsensitiveCompare{}(key, "Expect")) {
+            if (CaseInsensitiveCompare{}(val, "100-continue")) {
+                out.expect_continue = true;
+            }
+        }
+    }
+
+    // Reject requests specifying both Content-Length and Transfer-Encoding (RFC 7230 smuggling guard).
+    // 同時出現 Content-Length 與 Transfer-Encoding 時立即拒絕（防範 HTTP 請求夾帶攻擊）。
+    if (out.has_content_length && out.has_transfer_encoding) {
+        out.error_status = 400;
+        out.error_message = "Ambiguous Content-Length and Transfer-Encoding";
+        return out;
+    }
+
+    if (out.content_length > limits.max_body_size) {
+        out.error_status = 413;
+        out.error_message = "Payload Too Large";
+        return out;
+    }
+
     return out;
 }
 
@@ -1713,10 +2082,11 @@ public:
                     const std::string content_type = rb.content_type.empty() ? "application/json" : rb.content_type;
                     json += compat::format("          \"content\": {\n            \"{}\": {\n", detail::escape_json(content_type));
 
-                    const std::string schema_val = rb.schema_json.empty() ? "{ \"type\": \"object\" }" : rb.schema_json;
+                    const bool schema_valid = !rb.schema_json.empty() && detail::validate_json_syntax(rb.schema_json);
+                    const std::string schema_val = schema_valid ? rb.schema_json : "{ \"type\": \"object\" }";
                     json += "              \"schema\": " + schema_val;
 
-                    if (!rb.example_json.empty()) {
+                    if (!rb.example_json.empty() && detail::validate_json_syntax(rb.example_json)) {
                         json += ",\n              \"example\": " + rb.example_json;
                     }
                     json += "\n            }\n          }\n        }";
@@ -1745,11 +2115,11 @@ public:
 
 class SwaggerDocGenerator {
 public:
-    HTTPLIB23_NODISCARD static std::string generate_html(const string_view openapi_url, const string_view title = "Swagger UI") {
+    COMPAT_NODISCARD static auto generate_html(const string_view openapi_url, const string_view title = "Swagger UI") -> std::string {
         std::string html = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"UTF-8\">\n  <title>";
-        html += std::string(title);
+        html += detail::escape_html(title);
         html += "</title>\n  <link rel=\"stylesheet\" type=\"text/css\" href=\"https://unpkg.com/swagger-ui-dist@5/swagger-ui.css\" />\n  <style>\n    html { box-sizing: border-box; overflow-y: scroll; }\n    *, *:before, *:after { box-sizing: inherit; }\n    body { margin:0; background: #fafafa; }\n  </style>\n</head>\n<body>\n  <div id=\"swagger-ui\"></div>\n  <script src=\"https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js\" charset=\"UTF-8\"></script>\n  <script src=\"https://unpkg.com/swagger-ui-dist@5/swagger-ui-standalone-preset.js\" charset=\"UTF-8\"></script>\n  <script>\n    window.onload = function() {\n      window.ui = SwaggerUIBundle({\n        url: \"";
-        html += std::string(openapi_url);
+        html += detail::escape_js_string(openapi_url);
         html += "\",\n        dom_id: '#swagger-ui',\n        deepLinking: true,\n        presets: [\n          SwaggerUIBundle.presets.apis,\n          SwaggerUIStandalonePreset\n        ],\n        plugins: [\n          SwaggerUIBundle.plugins.DownloadUrl\n        ],\n        layout: \"StandaloneLayout\"\n      });\n    };\n  </script>\n</body>\n</html>";
         return html;
     }
@@ -1757,11 +2127,11 @@ public:
 
 class ScalarDocGenerator {
 public:
-    HTTPLIB23_NODISCARD static std::string generate_html(const string_view openapi_url, const string_view title = "Scalar API Reference") {
+    COMPAT_NODISCARD static auto generate_html(const string_view openapi_url, const string_view title = "Scalar API Reference") -> std::string {
         std::string html = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"UTF-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n  <title>";
-        html += std::string(title);
+        html += detail::escape_html(title);
         html += "</title>\n</head>\n<body>\n  <script id=\"api-reference\" data-url=\"";
-        html += std::string(openapi_url);
+        html += detail::escape_html(openapi_url);
         html += "\"></script>\n  <script src=\"https://cdn.jsdelivr.net/npm/@scalar/api-reference\"></script>\n</body>\n</html>";
         return html;
     }
@@ -2768,6 +3138,10 @@ private:
     NetworkContext m_net_ctx;
     socket_t m_listen_socket = invalid_socket;
     std::atomic<bool> m_running{false};
+    std::atomic<bool> m_accepting{false};
+    std::atomic<std::size_t> m_active_connections{0};
+    std::atomic<std::size_t> m_in_flight_requests{0};
+    ServerLimits m_limits{};
     Router m_router;
     std::vector<MiddlewareFunc> m_middlewares;
     std::unique_ptr<ThreadPool> m_pool;
@@ -2821,8 +3195,22 @@ public:
         return *this;
     }
 
-    [[nodiscard]] const DocOptions& get_doc_options() const noexcept {
+    COMPAT_NODISCARD auto get_doc_options() const noexcept -> const DocOptions& {
         return m_doc_options;
+    }
+
+    auto set_limits(const ServerLimits& limits) noexcept -> Server& {
+        m_limits = limits;
+        return *this;
+    }
+
+    auto set_max_connections(const std::size_t max_conns) noexcept -> Server& {
+        m_limits.max_connections = max_conns;
+        return *this;
+    }
+
+    COMPAT_NODISCARD auto get_limits() const noexcept -> const ServerLimits& {
+        return m_limits;
     }
 
     FluentRoute Get(std::string path, std::string summary = "") {
@@ -2922,6 +3310,7 @@ public:
         }
 
         m_running = true;
+        m_accepting.store(true, std::memory_order_release);
 #if defined(HTTPLIB23_PLATFORM_WINDOWS)
         m_iocp_draining.store(false, std::memory_order_release);
         m_pending_io.store(0, std::memory_order_release);
@@ -3006,6 +3395,7 @@ public:
         }
 
         m_running = true;
+        m_accepting.store(true, std::memory_order_release);
 #if defined(HTTPLIB23_PLATFORM_WINDOWS)
         m_iocp_draining.store(false, std::memory_order_release);
         m_pending_io.store(0, std::memory_order_release);
@@ -3017,13 +3407,51 @@ public:
 #endif
     }
 
-    auto stop() noexcept -> void {
-        if (!m_running.exchange(false, std::memory_order_acq_rel)) return;
+    /// <summary>
+    /// Gracefully stops accepting new connections, waits up to drain_timeout for in-flight
+    /// requests to complete, then closes remaining sockets and joins worker threads.
+    /// 優雅停止：先停止接受新連線並於 drain_timeout 內等待進行中請求完成，再關閉連線與執行緒。
+    /// </summary>
+    auto stop(const std::chrono::milliseconds drain_timeout = std::chrono::milliseconds(5000)) noexcept -> void {
+        if (!m_running.load(std::memory_order_acquire)) return;
 
+        // Phase 1: stop accepting new connections while workers finish in-flight requests.
+        // 階段 1：停止接受新連線，讓工作執行緒繼續完成進行中的請求與回應。
+        m_accepting.store(false, std::memory_order_release);
         if (m_listen_socket != invalid_socket) {
             close_socket(m_listen_socket);
             m_listen_socket = invalid_socket;
         }
+
+        if (drain_timeout.count() > 0) {
+            const auto drain_deadline = std::chrono::steady_clock::now() + drain_timeout;
+            while (m_in_flight_requests.load(std::memory_order_acquire) > 0 &&
+                   std::chrono::steady_clock::now() < drain_deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            // Also give queued responses a brief moment to flush to the kernel socket buffer.
+#if defined(HTTPLIB23_PLATFORM_WINDOWS)
+            const auto flush_wait = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+            while (std::chrono::steady_clock::now() < flush_wait) {
+                bool any_writing = false;
+                {
+                    std::lock_guard<std::mutex> lock(m_session_mutex);
+                    for (const auto& kv : m_sessions) {
+                        if (kv.second && kv.second->is_writing.load(std::memory_order_acquire)) {
+                            any_writing = true;
+                            break;
+                        }
+                    }
+                }
+                if (!any_writing) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+#endif
+        }
+
+        // Phase 2: stop server loop, cancel remaining sessions, and join threads.
+        // 階段 2：停止伺服器主迴圈、取消剩餘連線並回收所有執行緒。
+        if (!m_running.exchange(false, std::memory_order_acq_rel)) return;
 
         if (m_accept_thread.joinable()) m_accept_thread.join();
         if (m_watchdog_thread.joinable()) m_watchdog_thread.join();
@@ -3123,7 +3551,7 @@ private:
     }
 
     auto post_accept(AcceptContext* ctx) noexcept -> void {
-        if (!ctx || !m_running.load(std::memory_order_acquire) || m_listen_socket == invalid_socket) return;
+        if (!ctx || !m_accepting.load(std::memory_order_acquire) || m_listen_socket == invalid_socket) return;
 
         const socket_t accept_sock = ::WSASocketW(m_listen_family, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
         if (accept_sock == invalid_socket) return;
@@ -3171,14 +3599,30 @@ private:
 
         // Re-post AcceptEx immediately to keep the accept pipeline full.
         // 立即重新投遞 AcceptEx 以維持高併發連線接收管線飽滿。
-        if (m_running.load(std::memory_order_acquire)) {
+        if (m_accepting.load(std::memory_order_acquire)) {
             post_accept(ctx);
         }
 
-        if (!result || !m_running.load(std::memory_order_acquire) || client_socket == invalid_socket) {
+        if (!result || !m_accepting.load(std::memory_order_acquire) || client_socket == invalid_socket) {
             if (client_socket != invalid_socket) {
                 close_socket(client_socket);
             }
+            return;
+        }
+
+        // Connection limit backpressure: reject excess connections immediately with 503.
+        // 連線上限背壓防護：超出 max_connections 時立即回傳 503 並關閉連線。
+        if (m_limits.max_connections > 0 &&
+            m_active_connections.load(std::memory_order_acquire) >= m_limits.max_connections) {
+            static constexpr char RESP_503[] =
+                "HTTP/1.1 503 Service Unavailable\r\n"
+                "Content-Type: text/plain\r\n"
+                "Content-Length: 19\r\n"
+                "Connection: close\r\n\r\n"
+                "Service Unavailable";
+            ::send(client_socket, RESP_503, static_cast<int>(sizeof(RESP_503) - 1), 0);
+            ::shutdown(client_socket, SD_SEND);
+            close_socket(client_socket);
             return;
         }
 
@@ -3220,6 +3664,7 @@ private:
         {
             std::lock_guard<std::mutex> lock(m_session_mutex);
             m_sessions[client_socket] = session;
+            m_active_connections.fetch_add(1, std::memory_order_acq_rel);
         }
 
         post_read_loop(session);
@@ -3239,18 +3684,23 @@ private:
                 const std::size_t header_end = rx_sv.find("\r\n\r\n");
                 if (header_end != string_view::npos) {
                     session->header_length = header_end + 4;
-                    session->header_parsed = true;
-                    const string_view header_sv = rx_sv.substr(0, header_end);
-                    session->content_length = parse_content_length(header_sv);
-                    session->keep_alive = parse_keep_alive(header_sv);
-
-                    if (session->content_length > MAX_BODY_SIZE || session->header_length > MAX_HEADER_SIZE) {
-                        send_error_response(session, 413, "Payload Too Large", true);
+                    if (session->header_length > m_limits.max_header_size) {
+                        send_error_response(session, 413, "Header Size Exceeds Limit", true);
                         should_disconnect = true;
                         break;
                     }
+                    const string_view header_sv = rx_sv.substr(0, header_end);
+                    const auto inspect = detail::inspect_request_headers(header_sv, m_limits);
+                    if (inspect.error_status != 0) {
+                        send_error_response(session, inspect.error_status, inspect.error_message, true);
+                        should_disconnect = true;
+                        break;
+                    }
+                    session->header_parsed = true;
+                    session->content_length = inspect.content_length;
+                    session->keep_alive = inspect.keep_alive;
                 } else {
-                    if (session->rx_buffer.size() > MAX_HEADER_SIZE) {
+                    if (session->rx_buffer.size() > m_limits.max_header_size) {
                         send_error_response(session, 413, "Header Size Exceeds Limit", true);
                         should_disconnect = true;
                     }
@@ -3263,6 +3713,13 @@ private:
                 if (session->rx_buffer.size() >= total_expected) {
                     std::string full_request = session->rx_buffer.substr(0, total_expected);
                     session->rx_buffer.erase(0, total_expected);
+                    // High-watermark shrink to avoid pinning huge memory after a single large request.
+                    // 高水位緩衝區縮容，避免單次大請求導致連線永久佔用大量記憶體。
+                    if (session->rx_buffer.empty() && session->rx_buffer.capacity() > m_limits.rx_buffer_shrink_threshold) {
+                        std::string fresh;
+                        fresh.reserve(4096);
+                        session->rx_buffer.swap(fresh);
+                    }
                     const bool keep = session->keep_alive;
                     session->header_parsed = false;
                     session->content_length = 0;
@@ -3489,13 +3946,25 @@ private:
                             ::setsockopt(client_sock, SOL_SOCKET, SO_NOSIGPIPE, &opt, sizeof(opt));
 #endif
 
-                            auto session = std::make_shared<ConnectionSession>();
-                            session->socket = client_sock;
-                            session->keep_alive = true;
-                            session->rx_buffer.reserve(4096);
+                            if (m_limits.max_connections > 0 &&
+                                m_active_connections.load(std::memory_order_acquire) >= m_limits.max_connections) {
+                                static constexpr char RESP_503[] =
+                                    "HTTP/1.1 503 Service Unavailable\r\n"
+                                    "Content-Type: text/plain\r\n"
+                                    "Content-Length: 19\r\n"
+                                    "Connection: close\r\n\r\n"
+                                    "Service Unavailable";
+                                const ssize_t sent = ::send(client_sock, RESP_503, sizeof(RESP_503) - 1, 0);
+                                (void)sent;
+                                close_socket(client_sock);
+                                continue;
+                            }
+
+                            auto session = m_session_pool->acquire(client_sock);
                             {
                                 std::lock_guard<std::mutex> lock(m_session_mutex);
                                 m_sessions[client_sock] = session;
+                                m_active_connections.fetch_add(1, std::memory_order_acq_rel);
                             }
 
                             m_multiplexer->add_socket(client_sock);
@@ -3549,18 +4018,23 @@ private:
                                 const size_t header_end = rx_sv.find("\r\n\r\n");
                                 if (header_end != std::string_view::npos) {
                                     session->header_length = header_end + 4;
-                                    session->header_parsed = true;
-                                    const std::string_view header_sv = rx_sv.substr(0, header_end);
-                                    session->content_length = parse_content_length(header_sv);
-                                    session->keep_alive = parse_keep_alive(header_sv);
-
-                                    if (session->content_length > MAX_BODY_SIZE || session->header_length > MAX_HEADER_SIZE) {
-                                        send_error_response(session, 413, "Payload Too Large", true);
+                                    if (session->header_length > m_limits.max_header_size) {
+                                        send_error_response(session, 413, "Header Size Exceeds Limit", true);
                                         should_disconnect = true;
                                         break;
                                     }
+                                    const std::string_view header_sv = rx_sv.substr(0, header_end);
+                                    const auto inspect = detail::inspect_request_headers(header_sv, m_limits);
+                                    if (inspect.error_status != 0) {
+                                        send_error_response(session, inspect.error_status, inspect.error_message, true);
+                                        should_disconnect = true;
+                                        break;
+                                    }
+                                    session->header_parsed = true;
+                                    session->content_length = inspect.content_length;
+                                    session->keep_alive = inspect.keep_alive;
                                 } else {
-                                    if (session->rx_buffer.size() > MAX_HEADER_SIZE) {
+                                    if (session->rx_buffer.size() > m_limits.max_header_size) {
                                         send_error_response(session, 413, "Header Size Exceeds Limit", true);
                                         should_disconnect = true;
                                     }
@@ -3573,6 +4047,11 @@ private:
                                 if (session->rx_buffer.size() >= total_expected) {
                                     std::string full_request = session->rx_buffer.substr(0, total_expected);
                                     session->rx_buffer.erase(0, total_expected);
+                                    if (session->rx_buffer.empty() && session->rx_buffer.capacity() > m_limits.rx_buffer_shrink_threshold) {
+                                        std::string fresh;
+                                        fresh.reserve(4096);
+                                        session->rx_buffer.swap(fresh);
+                                    }
                                     const bool keep = session->keep_alive;
                                     session->header_parsed = false;
                                     session->content_length = 0;
@@ -3633,6 +4112,9 @@ private:
             if (it == m_sessions.end()) return;
             session = std::move(it->second);
             m_sessions.erase(it);
+            if (m_active_connections.load(std::memory_order_acquire) > 0) {
+                m_active_connections.fetch_sub(1, std::memory_order_acq_rel);
+            }
         }
 
         if (!session) return;
@@ -3831,6 +4313,16 @@ private:
 
     auto handle_http_request(const std::shared_ptr<ConnectionSession>& session, const std::string& request_str, const bool keep_alive_req) noexcept -> void {
         if (!session) return;
+        struct InFlightGuard {
+            std::atomic<std::size_t>& counter;
+            explicit InFlightGuard(std::atomic<std::size_t>& c) noexcept : counter(c) {
+                counter.fetch_add(1, std::memory_order_acq_rel);
+            }
+            ~InFlightGuard() noexcept {
+                counter.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        } guard(m_in_flight_requests);
+
         Request req;
         req.remote_ip = session->remote_ip;
         Response res;

@@ -194,10 +194,11 @@ public:
                     const std::string content_type = rb.content_type.empty() ? "application/json" : rb.content_type;
                     json += compat::format("          \"content\": {\n            \"{}\": {\n", detail::escape_json(content_type));
 
-                    const std::string schema_val = rb.schema_json.empty() ? "{ \"type\": \"object\" }" : rb.schema_json;
+                    const bool schema_valid = !rb.schema_json.empty() && detail::validate_json_syntax(rb.schema_json);
+                    const std::string schema_val = schema_valid ? rb.schema_json : "{ \"type\": \"object\" }";
                     json += "              \"schema\": " + schema_val;
 
-                    if (!rb.example_json.empty()) {
+                    if (!rb.example_json.empty() && detail::validate_json_syntax(rb.example_json)) {
                         json += ",\n              \"example\": " + rb.example_json;
                     }
                     json += "\n            }\n          }\n        }";
@@ -226,11 +227,11 @@ public:
 
 class SwaggerDocGenerator {
 public:
-    HTTPLIB23_NODISCARD static std::string generate_html(const string_view openapi_url, const string_view title = "Swagger UI") {
+    COMPAT_NODISCARD static auto generate_html(const string_view openapi_url, const string_view title = "Swagger UI") -> std::string {
         std::string html = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"UTF-8\">\n  <title>";
-        html += std::string(title);
+        html += detail::escape_html(title);
         html += "</title>\n  <link rel=\"stylesheet\" type=\"text/css\" href=\"https://unpkg.com/swagger-ui-dist@5/swagger-ui.css\" />\n  <style>\n    html { box-sizing: border-box; overflow-y: scroll; }\n    *, *:before, *:after { box-sizing: inherit; }\n    body { margin:0; background: #fafafa; }\n  </style>\n</head>\n<body>\n  <div id=\"swagger-ui\"></div>\n  <script src=\"https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js\" charset=\"UTF-8\"></script>\n  <script src=\"https://unpkg.com/swagger-ui-dist@5/swagger-ui-standalone-preset.js\" charset=\"UTF-8\"></script>\n  <script>\n    window.onload = function() {\n      window.ui = SwaggerUIBundle({\n        url: \"";
-        html += std::string(openapi_url);
+        html += detail::escape_js_string(openapi_url);
         html += "\",\n        dom_id: '#swagger-ui',\n        deepLinking: true,\n        presets: [\n          SwaggerUIBundle.presets.apis,\n          SwaggerUIStandalonePreset\n        ],\n        plugins: [\n          SwaggerUIBundle.plugins.DownloadUrl\n        ],\n        layout: \"StandaloneLayout\"\n      });\n    };\n  </script>\n</body>\n</html>";
         return html;
     }
@@ -238,11 +239,11 @@ public:
 
 class ScalarDocGenerator {
 public:
-    HTTPLIB23_NODISCARD static std::string generate_html(const string_view openapi_url, const string_view title = "Scalar API Reference") {
+    COMPAT_NODISCARD static auto generate_html(const string_view openapi_url, const string_view title = "Scalar API Reference") -> std::string {
         std::string html = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"UTF-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n  <title>";
-        html += std::string(title);
+        html += detail::escape_html(title);
         html += "</title>\n</head>\n<body>\n  <script id=\"api-reference\" data-url=\"";
-        html += std::string(openapi_url);
+        html += detail::escape_html(openapi_url);
         html += "\"></script>\n  <script src=\"https://cdn.jsdelivr.net/npm/@scalar/api-reference\"></script>\n</body>\n</html>";
         return html;
     }

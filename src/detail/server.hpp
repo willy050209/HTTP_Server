@@ -28,6 +28,10 @@ private:
     NetworkContext m_net_ctx;
     socket_t m_listen_socket = invalid_socket;
     std::atomic<bool> m_running{false};
+    std::atomic<bool> m_accepting{false};
+    std::atomic<std::size_t> m_active_connections{0};
+    std::atomic<std::size_t> m_in_flight_requests{0};
+    ServerLimits m_limits{};
     Router m_router;
     std::vector<MiddlewareFunc> m_middlewares;
     std::unique_ptr<ThreadPool> m_pool;
@@ -81,8 +85,22 @@ public:
         return *this;
     }
 
-    [[nodiscard]] const DocOptions& get_doc_options() const noexcept {
+    COMPAT_NODISCARD auto get_doc_options() const noexcept -> const DocOptions& {
         return m_doc_options;
+    }
+
+    auto set_limits(const ServerLimits& limits) noexcept -> Server& {
+        m_limits = limits;
+        return *this;
+    }
+
+    auto set_max_connections(const std::size_t max_conns) noexcept -> Server& {
+        m_limits.max_connections = max_conns;
+        return *this;
+    }
+
+    COMPAT_NODISCARD auto get_limits() const noexcept -> const ServerLimits& {
+        return m_limits;
     }
 
     FluentRoute Get(std::string path, std::string summary = "") {
@@ -182,6 +200,7 @@ public:
         }
 
         m_running = true;
+        m_accepting.store(true, std::memory_order_release);
 #if defined(HTTPLIB23_PLATFORM_WINDOWS)
         m_iocp_draining.store(false, std::memory_order_release);
         m_pending_io.store(0, std::memory_order_release);
@@ -266,6 +285,7 @@ public:
         }
 
         m_running = true;
+        m_accepting.store(true, std::memory_order_release);
 #if defined(HTTPLIB23_PLATFORM_WINDOWS)
         m_iocp_draining.store(false, std::memory_order_release);
         m_pending_io.store(0, std::memory_order_release);
@@ -277,13 +297,51 @@ public:
 #endif
     }
 
-    auto stop() noexcept -> void {
-        if (!m_running.exchange(false, std::memory_order_acq_rel)) return;
+    /// <summary>
+    /// Gracefully stops accepting new connections, waits up to drain_timeout for in-flight
+    /// requests to complete, then closes remaining sockets and joins worker threads.
+    /// 優雅停止：先停止接受新連線並於 drain_timeout 內等待進行中請求完成，再關閉連線與執行緒。
+    /// </summary>
+    auto stop(const std::chrono::milliseconds drain_timeout = std::chrono::milliseconds(5000)) noexcept -> void {
+        if (!m_running.load(std::memory_order_acquire)) return;
 
+        // Phase 1: stop accepting new connections while workers finish in-flight requests.
+        // 階段 1：停止接受新連線，讓工作執行緒繼續完成進行中的請求與回應。
+        m_accepting.store(false, std::memory_order_release);
         if (m_listen_socket != invalid_socket) {
             close_socket(m_listen_socket);
             m_listen_socket = invalid_socket;
         }
+
+        if (drain_timeout.count() > 0) {
+            const auto drain_deadline = std::chrono::steady_clock::now() + drain_timeout;
+            while (m_in_flight_requests.load(std::memory_order_acquire) > 0 &&
+                   std::chrono::steady_clock::now() < drain_deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            // Also give queued responses a brief moment to flush to the kernel socket buffer.
+#if defined(HTTPLIB23_PLATFORM_WINDOWS)
+            const auto flush_wait = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+            while (std::chrono::steady_clock::now() < flush_wait) {
+                bool any_writing = false;
+                {
+                    std::lock_guard<std::mutex> lock(m_session_mutex);
+                    for (const auto& kv : m_sessions) {
+                        if (kv.second && kv.second->is_writing.load(std::memory_order_acquire)) {
+                            any_writing = true;
+                            break;
+                        }
+                    }
+                }
+                if (!any_writing) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+#endif
+        }
+
+        // Phase 2: stop server loop, cancel remaining sessions, and join threads.
+        // 階段 2：停止伺服器主迴圈、取消剩餘連線並回收所有執行緒。
+        if (!m_running.exchange(false, std::memory_order_acq_rel)) return;
 
         if (m_accept_thread.joinable()) m_accept_thread.join();
         if (m_watchdog_thread.joinable()) m_watchdog_thread.join();
@@ -383,7 +441,7 @@ private:
     }
 
     auto post_accept(AcceptContext* ctx) noexcept -> void {
-        if (!ctx || !m_running.load(std::memory_order_acquire) || m_listen_socket == invalid_socket) return;
+        if (!ctx || !m_accepting.load(std::memory_order_acquire) || m_listen_socket == invalid_socket) return;
 
         const socket_t accept_sock = ::WSASocketW(m_listen_family, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
         if (accept_sock == invalid_socket) return;
@@ -431,14 +489,30 @@ private:
 
         // Re-post AcceptEx immediately to keep the accept pipeline full.
         // 立即重新投遞 AcceptEx 以維持高併發連線接收管線飽滿。
-        if (m_running.load(std::memory_order_acquire)) {
+        if (m_accepting.load(std::memory_order_acquire)) {
             post_accept(ctx);
         }
 
-        if (!result || !m_running.load(std::memory_order_acquire) || client_socket == invalid_socket) {
+        if (!result || !m_accepting.load(std::memory_order_acquire) || client_socket == invalid_socket) {
             if (client_socket != invalid_socket) {
                 close_socket(client_socket);
             }
+            return;
+        }
+
+        // Connection limit backpressure: reject excess connections immediately with 503.
+        // 連線上限背壓防護：超出 max_connections 時立即回傳 503 並關閉連線。
+        if (m_limits.max_connections > 0 &&
+            m_active_connections.load(std::memory_order_acquire) >= m_limits.max_connections) {
+            static constexpr char RESP_503[] =
+                "HTTP/1.1 503 Service Unavailable\r\n"
+                "Content-Type: text/plain\r\n"
+                "Content-Length: 19\r\n"
+                "Connection: close\r\n\r\n"
+                "Service Unavailable";
+            ::send(client_socket, RESP_503, static_cast<int>(sizeof(RESP_503) - 1), 0);
+            ::shutdown(client_socket, SD_SEND);
+            close_socket(client_socket);
             return;
         }
 
@@ -480,6 +554,7 @@ private:
         {
             std::lock_guard<std::mutex> lock(m_session_mutex);
             m_sessions[client_socket] = session;
+            m_active_connections.fetch_add(1, std::memory_order_acq_rel);
         }
 
         post_read_loop(session);
@@ -499,18 +574,23 @@ private:
                 const std::size_t header_end = rx_sv.find("\r\n\r\n");
                 if (header_end != string_view::npos) {
                     session->header_length = header_end + 4;
-                    session->header_parsed = true;
-                    const string_view header_sv = rx_sv.substr(0, header_end);
-                    session->content_length = parse_content_length(header_sv);
-                    session->keep_alive = parse_keep_alive(header_sv);
-
-                    if (session->content_length > MAX_BODY_SIZE || session->header_length > MAX_HEADER_SIZE) {
-                        send_error_response(session, 413, "Payload Too Large", true);
+                    if (session->header_length > m_limits.max_header_size) {
+                        send_error_response(session, 413, "Header Size Exceeds Limit", true);
                         should_disconnect = true;
                         break;
                     }
+                    const string_view header_sv = rx_sv.substr(0, header_end);
+                    const auto inspect = detail::inspect_request_headers(header_sv, m_limits);
+                    if (inspect.error_status != 0) {
+                        send_error_response(session, inspect.error_status, inspect.error_message, true);
+                        should_disconnect = true;
+                        break;
+                    }
+                    session->header_parsed = true;
+                    session->content_length = inspect.content_length;
+                    session->keep_alive = inspect.keep_alive;
                 } else {
-                    if (session->rx_buffer.size() > MAX_HEADER_SIZE) {
+                    if (session->rx_buffer.size() > m_limits.max_header_size) {
                         send_error_response(session, 413, "Header Size Exceeds Limit", true);
                         should_disconnect = true;
                     }
@@ -523,6 +603,13 @@ private:
                 if (session->rx_buffer.size() >= total_expected) {
                     std::string full_request = session->rx_buffer.substr(0, total_expected);
                     session->rx_buffer.erase(0, total_expected);
+                    // High-watermark shrink to avoid pinning huge memory after a single large request.
+                    // 高水位緩衝區縮容，避免單次大請求導致連線永久佔用大量記憶體。
+                    if (session->rx_buffer.empty() && session->rx_buffer.capacity() > m_limits.rx_buffer_shrink_threshold) {
+                        std::string fresh;
+                        fresh.reserve(4096);
+                        session->rx_buffer.swap(fresh);
+                    }
                     const bool keep = session->keep_alive;
                     session->header_parsed = false;
                     session->content_length = 0;
@@ -749,13 +836,25 @@ private:
                             ::setsockopt(client_sock, SOL_SOCKET, SO_NOSIGPIPE, &opt, sizeof(opt));
 #endif
 
-                            auto session = std::make_shared<ConnectionSession>();
-                            session->socket = client_sock;
-                            session->keep_alive = true;
-                            session->rx_buffer.reserve(4096);
+                            if (m_limits.max_connections > 0 &&
+                                m_active_connections.load(std::memory_order_acquire) >= m_limits.max_connections) {
+                                static constexpr char RESP_503[] =
+                                    "HTTP/1.1 503 Service Unavailable\r\n"
+                                    "Content-Type: text/plain\r\n"
+                                    "Content-Length: 19\r\n"
+                                    "Connection: close\r\n\r\n"
+                                    "Service Unavailable";
+                                const ssize_t sent = ::send(client_sock, RESP_503, sizeof(RESP_503) - 1, 0);
+                                (void)sent;
+                                close_socket(client_sock);
+                                continue;
+                            }
+
+                            auto session = m_session_pool->acquire(client_sock);
                             {
                                 std::lock_guard<std::mutex> lock(m_session_mutex);
                                 m_sessions[client_sock] = session;
+                                m_active_connections.fetch_add(1, std::memory_order_acq_rel);
                             }
 
                             m_multiplexer->add_socket(client_sock);
@@ -809,18 +908,23 @@ private:
                                 const size_t header_end = rx_sv.find("\r\n\r\n");
                                 if (header_end != std::string_view::npos) {
                                     session->header_length = header_end + 4;
-                                    session->header_parsed = true;
-                                    const std::string_view header_sv = rx_sv.substr(0, header_end);
-                                    session->content_length = parse_content_length(header_sv);
-                                    session->keep_alive = parse_keep_alive(header_sv);
-
-                                    if (session->content_length > MAX_BODY_SIZE || session->header_length > MAX_HEADER_SIZE) {
-                                        send_error_response(session, 413, "Payload Too Large", true);
+                                    if (session->header_length > m_limits.max_header_size) {
+                                        send_error_response(session, 413, "Header Size Exceeds Limit", true);
                                         should_disconnect = true;
                                         break;
                                     }
+                                    const std::string_view header_sv = rx_sv.substr(0, header_end);
+                                    const auto inspect = detail::inspect_request_headers(header_sv, m_limits);
+                                    if (inspect.error_status != 0) {
+                                        send_error_response(session, inspect.error_status, inspect.error_message, true);
+                                        should_disconnect = true;
+                                        break;
+                                    }
+                                    session->header_parsed = true;
+                                    session->content_length = inspect.content_length;
+                                    session->keep_alive = inspect.keep_alive;
                                 } else {
-                                    if (session->rx_buffer.size() > MAX_HEADER_SIZE) {
+                                    if (session->rx_buffer.size() > m_limits.max_header_size) {
                                         send_error_response(session, 413, "Header Size Exceeds Limit", true);
                                         should_disconnect = true;
                                     }
@@ -833,6 +937,11 @@ private:
                                 if (session->rx_buffer.size() >= total_expected) {
                                     std::string full_request = session->rx_buffer.substr(0, total_expected);
                                     session->rx_buffer.erase(0, total_expected);
+                                    if (session->rx_buffer.empty() && session->rx_buffer.capacity() > m_limits.rx_buffer_shrink_threshold) {
+                                        std::string fresh;
+                                        fresh.reserve(4096);
+                                        session->rx_buffer.swap(fresh);
+                                    }
                                     const bool keep = session->keep_alive;
                                     session->header_parsed = false;
                                     session->content_length = 0;
@@ -893,6 +1002,9 @@ private:
             if (it == m_sessions.end()) return;
             session = std::move(it->second);
             m_sessions.erase(it);
+            if (m_active_connections.load(std::memory_order_acquire) > 0) {
+                m_active_connections.fetch_sub(1, std::memory_order_acq_rel);
+            }
         }
 
         if (!session) return;
@@ -1091,6 +1203,16 @@ private:
 
     auto handle_http_request(const std::shared_ptr<ConnectionSession>& session, const std::string& request_str, const bool keep_alive_req) noexcept -> void {
         if (!session) return;
+        struct InFlightGuard {
+            std::atomic<std::size_t>& counter;
+            explicit InFlightGuard(std::atomic<std::size_t>& c) noexcept : counter(c) {
+                counter.fetch_add(1, std::memory_order_acq_rel);
+            }
+            ~InFlightGuard() noexcept {
+                counter.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        } guard(m_in_flight_requests);
+
         Request req;
         req.remote_ip = session->remote_ip;
         Response res;

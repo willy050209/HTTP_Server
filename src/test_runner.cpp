@@ -763,6 +763,154 @@ void test_p0_iocp_stability() {
     server.stop();
 }
 
+static auto raw_http_exchange(const std::uint16_t port, const std::string& raw_req) -> std::string {
+    const socket_t sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sock == invalid_socket) return "";
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (::connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == socket_error_val) {
+        close_socket(sock);
+        return "";
+    }
+    ::send(sock, raw_req.data(), static_cast<int>(raw_req.size()), 0);
+    std::string resp;
+    char buf[4096];
+    while (true) {
+        const ssize_t n = ::recv(sock, buf, static_cast<int>(sizeof(buf)), 0);
+        if (n <= 0) break;
+        resp.append(buf, static_cast<std::size_t>(n));
+    }
+    close_socket(sock);
+    return resp;
+}
+
+/// <summary>
+/// 安全性與生產韌性測試: CL+TE 防護、上限、503 背壓、優雅排空、XSS 跳脫與 JSON 驗證。
+/// </summary>
+void test_security_and_resilience() {
+    std::println("[TEST] Running Security & Production Resilience Tests...");
+
+    // 1. JSON syntax validator unit tests
+    assert(httplib23::detail::validate_json_syntax(R"({"a":1,"b":[true,false,null,"hi\n"]})") == true);
+    assert(httplib23::detail::validate_json_syntax(R"({"bad": })") == false);
+    assert(httplib23::detail::validate_json_syntax(R"({unquoted: 1})") == false);
+    assert(httplib23::detail::validate_json_syntax(R"("trailing" garbage)") == false);
+
+    // 2. OpenAPI invalid schema/example resilience & Swagger/Scalar XSS escaping
+    {
+        httplib23::Router router;
+        auto& e = router.add_route(httplib23::Method::POST, "/safe", "Safe");
+        httplib23::FluentRoute(e.meta, e.handler).body("desc", "{broken", "{invalid_schema", true);
+        const std::string spec = httplib23::OpenApiGenerator::generate_spec(router.get_routes(), "Sec", "1.0");
+        assert(httplib23::detail::validate_json_syntax(spec) == true);
+        assert(spec.find("\"type\": \"object\"") != std::string::npos);
+
+        const std::string xss_title = "<script>alert('xss')</script>";
+        const std::string xss_url = "/openapi.json\"<script>";
+        const std::string sw = httplib23::SwaggerDocGenerator::generate_html(xss_url, xss_title);
+        const std::string sc = httplib23::ScalarDocGenerator::generate_html(xss_url, xss_title);
+        assert(sw.find("<script>alert") == std::string::npos);
+        assert(sw.find("&lt;script&gt;") != std::string::npos);
+        assert(sw.find("\\u003cscript\\u003e") != std::string::npos);
+        assert(sc.find("<script>alert") == std::string::npos);
+        assert(sc.find("&lt;script&gt;") != std::string::npos);
+    }
+
+    // 3. Protocol attack defenses (CL+TE smuggling, conflicting CL, URI > limit, headers > limit)
+    {
+        httplib23::Server server;
+        server.enable_docs(false);
+        httplib23::ServerLimits limits;
+        limits.max_uri_length = 64;
+        limits.max_header_count = 5;
+        server.set_limits(limits);
+        server.Get("/ok").handle([](const httplib23::Request&, httplib23::Response& res) {
+            res.set_content("ok");
+        });
+        server.Get("/slow").handle([](const httplib23::Request&, httplib23::Response& res) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            res.set_content("drained");
+        });
+
+        const std::uint16_t port = 18086;
+        assert(server.listen("127.0.0.1", port) == true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+        // CL + TE smuggling -> 400
+        const std::string r_smug = raw_http_exchange(port,
+            "POST /ok HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nhello");
+        assert(r_smug.find("400 Bad Request") != std::string::npos);
+
+        // Conflicting Content-Length -> 400
+        const std::string r_dup_cl = raw_http_exchange(port,
+            "POST /ok HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 3\r\nContent-Length: 7\r\nConnection: close\r\n\r\nabc");
+        assert(r_dup_cl.find("400 Bad Request") != std::string::npos);
+
+        // Invalid non-numeric Content-Length -> 400
+        const std::string r_bad_cl = raw_http_exchange(port,
+            "POST /ok HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 12abc\r\nConnection: close\r\n\r\n");
+        assert(r_bad_cl.find("400 Bad Request") != std::string::npos);
+
+        // URI > 64 -> 414
+        const std::string long_uri(100, 'a');
+        const std::string r_uri = raw_http_exchange(port,
+            "GET /" + long_uri + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        assert(r_uri.find("414 URI Too Long") != std::string::npos);
+
+        // Header count > 5 -> 431
+        const std::string r_hdrs = raw_http_exchange(port,
+            "GET /ok HTTP/1.1\r\nHost: 127.0.0.1\r\nX-1: 1\r\nX-2: 2\r\nX-3: 3\r\nX-4: 4\r\nX-5: 5\r\nConnection: close\r\n\r\n");
+        assert(r_hdrs.find("431 Request Header Fields Too Large") != std::string::npos);
+
+        // Graceful drain: start slow request, call stop(2000ms), verify response is "drained"
+        std::string slow_resp;
+        std::thread client_th([port, &slow_resp]() {
+            slow_resp = raw_http_exchange(port,
+                "GET /slow HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        server.stop(std::chrono::milliseconds(2000));
+        client_th.join();
+        assert(slow_resp.find("200 OK") != std::string::npos);
+        assert(slow_resp.find("drained") != std::string::npos);
+    }
+
+    // 4. max_connections backpressure -> 503 Service Unavailable
+    {
+        httplib23::Server server;
+        server.enable_docs(false);
+        server.set_max_connections(1);
+        server.Get("/ok").handle([](const httplib23::Request&, httplib23::Response& res) {
+            res.set_content("ok");
+        });
+
+        const std::uint16_t port = 18087;
+        assert(server.listen("127.0.0.1", port) == true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+        // Hold 1 idle keep-alive socket open
+        const socket_t held = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        assert(held != invalid_socket);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        assert(::connect(held, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != socket_error_val);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+        const std::string r_503 = raw_http_exchange(port,
+            "GET /ok HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        assert(r_503.find("503 Service Unavailable") != std::string::npos);
+
+        close_socket(held);
+        server.stop();
+    }
+
+    std::println("  -> Security & Production Resilience tests passed!");
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::cout << std::unitbuf;
@@ -779,6 +927,7 @@ int main() {
     test_server_client_integration();
     test_doc_configuration();
     test_p0_iocp_stability();
+    test_security_and_resilience();
 
     std::println("\n[ALL TESTS PASSED SUCCESSFULLY!]\n");
 
