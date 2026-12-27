@@ -44,13 +44,13 @@ LOCAL_INCLUDE_RE = re.compile(r'^\s*#include\s+"(?:detail/)?([a-zA-Z0-9_\-/]+\.h
 HEADER_BANNER = """\
 // filepath: include/httplib23.hpp
 // AUTO-GENERATED FILE — DO NOT EDIT DIRECTLY.
-// Edit modular sources under src/detail/*.hpp and regenerate with:
+// Edit modular sources under src/detail/ and regenerate with:
 //   python scripts/amalgamate.py
 /**
  * @file httplib23.hpp
- * @brief Single-header distribution of httplib23 (auto-generated from src/detail/*.hpp).
+ * @brief Single-header distribution of httplib23 (auto-generated from src/detail/ modules).
  *        Modern C++23 high-concurrency HTTP/1.1 Server & Client with C++14/17/20 compatibility.
- *        httplib23 單一標頭發行版（由 src/detail/*.hpp 自動合併生成）。
+ *        httplib23 單一標頭發行版（由 src/detail/ 模組自動合併生成）。
  *        支援 C++14/17/20/23 全標準相容之高併發 HTTP/1.1 伺服器與客戶端。
  */
 #ifndef HTTPLIB23_HPP

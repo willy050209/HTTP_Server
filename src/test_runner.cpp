@@ -580,7 +580,122 @@ void test_doc_configuration() {
     std::println("  -> API Documentation configuration tests passed!");
 }
 
+/// <summary>
+/// P0 穩定性測試: 大回應完整傳輸 (>2.5MB)、HTTP/1.1 Pipelining 與快速斷線生命週期壓力測試。
+/// </summary>
+void test_p0_iocp_stability() {
+    std::println("[TEST] Running P0 Stability Tests (Large Payload, Pipelining, Rapid Disconnect)...");
+
+    httplib23::Server server;
+    server.enable_docs(false);
+
+    const std::size_t LARGE_SIZE = 2u * 1024u * 1024u + 512u * 1024u; // 2.5 MB
+    std::string expected_large(LARGE_SIZE, 'A');
+    for (std::size_t i = 0; i < LARGE_SIZE; i += 1024) {
+        expected_large[i] = static_cast<char>('A' + ((i / 1024) % 26));
+    }
+
+    server.Get("/large").handle([&expected_large](const httplib23::Request&, httplib23::Response& res) {
+        res.set_content(expected_large, "application/octet-stream");
+    });
+
+    server.Get("/pipe/{id}").handle([](const httplib23::Request& req, httplib23::Response& res) {
+        const auto id_opt = req.get_path_param("id");
+        res.set_content(id_opt.has_value() ? *id_opt : "?", "text/plain");
+    });
+
+    const std::uint16_t port = 18085;
+    assert(server.listen("127.0.0.1", port) == true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    // 1. Large >2.5 MB response integrity test
+    {
+        httplib23::Client client("127.0.0.1", port);
+        const auto res = client.Get("/large");
+        assert(res.has_value());
+        assert(res->status == 200);
+        assert(res->body.size() == LARGE_SIZE);
+        assert(res->body == expected_large);
+        std::println("  -> Large payload (2.5 MB) transferred intact!");
+    }
+
+    // 2. HTTP/1.1 Pipelining test (10 requests in one TCP send)
+    {
+        const socket_t sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        assert(sock != invalid_socket);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        assert(::connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != socket_error_val);
+
+        std::string batch;
+        for (std::int32_t i = 0; i < 10; ++i) {
+            batch += "GET /pipe/" + std::to_string(i) + " HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+            batch += (i == 9) ? "Connection: close\r\n\r\n" : "Connection: keep-alive\r\n\r\n";
+        }
+        std::size_t sent_total = 0;
+        while (sent_total < batch.size()) {
+            const ssize_t n = ::send(sock, batch.data() + sent_total, static_cast<int>(batch.size() - sent_total), 0);
+            assert(n > 0);
+            sent_total += static_cast<std::size_t>(n);
+        }
+
+        std::string raw;
+        char buf[4096];
+        while (true) {
+            const ssize_t n = ::recv(sock, buf, static_cast<int>(sizeof(buf)), 0);
+            if (n <= 0) break;
+            raw.append(buf, static_cast<std::size_t>(n));
+        }
+        close_socket(sock);
+
+        std::size_t pos = 0;
+        for (std::int32_t i = 0; i < 10; ++i) {
+            const std::size_t hdr_end = raw.find("\r\n\r\n", pos);
+            assert(hdr_end != std::string::npos);
+            const std::string expected_body = std::to_string(i);
+            const std::size_t body_start = hdr_end + 4;
+            assert(body_start + expected_body.size() <= raw.size());
+            assert(raw.substr(body_start, expected_body.size()) == expected_body);
+            pos = body_start + expected_body.size();
+        }
+        std::println("  -> HTTP/1.1 Pipelining (10 back-to-back requests) passed!");
+    }
+
+    // 3. Rapid connect/disconnect churn stress test (lifetime / CancelIoEx)
+    {
+        std::vector<std::thread> churn;
+        for (std::int32_t t = 0; t < 16; ++t) {
+            churn.emplace_back([port]() {
+                for (std::int32_t i = 0; i < 15; ++i) {
+                    const socket_t sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                    if (sock == invalid_socket) continue;
+                    sockaddr_in addr{};
+                    addr.sin_family = AF_INET;
+                    addr.sin_port = htons(port);
+                    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+                    if (::connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != socket_error_val) {
+                        const char req[] = "GET /large HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+                        ::send(sock, req, static_cast<int>(sizeof(req) - 1), 0);
+                    }
+                    close_socket(sock);
+                }
+            });
+        }
+        for (auto& th : churn) {
+            if (th.joinable()) th.join();
+        }
+        std::println("  -> Rapid connect/disconnect churn stress test passed!");
+    }
+
+    server.stop();
+}
+
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::cout << std::unitbuf;
+
     std::println("========================================================");
     std::println("Running httplib23 C++23 Comprehensive Test Suite");
     std::println("========================================================");
@@ -592,6 +707,7 @@ int main() {
     test_openapi_generator();
     test_server_client_integration();
     test_doc_configuration();
+    test_p0_iocp_stability();
 
     std::println("\n[ALL TESTS PASSED SUCCESSFULLY!]\n");
 
