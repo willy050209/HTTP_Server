@@ -413,15 +413,17 @@ public:
         // Phase 1: stop accepting new connections while workers finish in-flight requests.
         // 階段 1：停止接受新連線，讓工作執行緒繼續完成進行中的請求與回應。
         m_accepting.store(false, std::memory_order_release);
+#if defined(HTTPLIB23_PLATFORM_WINDOWS)
         const socket_t listen_fd = m_listen_socket.exchange(invalid_socket, std::memory_order_acq_rel);
         if (listen_fd != invalid_socket) {
-#if !defined(HTTPLIB23_PLATFORM_WINDOWS)
-            if (m_multiplexer) {
-                m_multiplexer->remove_socket(listen_fd);
-            }
-#endif
             close_socket(listen_fd);
         }
+#else
+        const socket_t listen_fd = m_listen_socket.load(std::memory_order_acquire);
+        if (listen_fd != invalid_socket && m_multiplexer) {
+            m_multiplexer->remove_socket(listen_fd);
+        }
+#endif
 
         if (drain_timeout.count() > 0) {
             const auto drain_deadline = std::chrono::steady_clock::now() + drain_timeout;
@@ -455,6 +457,16 @@ public:
 
         if (m_accept_thread.joinable()) m_accept_thread.join();
         if (m_watchdog_thread.joinable()) m_watchdog_thread.join();
+
+#if !defined(HTTPLIB23_PLATFORM_WINDOWS)
+        // Join POSIX poll thread before closing listen/client sockets so no concurrent recv/accept races with close.
+        // 在關閉監聽與客戶端 Socket 之前先回收 POSIX poll 執行緒，避免 close 與 recv/accept 發生資料競爭。
+        if (m_poll_thread.joinable()) m_poll_thread.join();
+        const socket_t closing_listen_fd = m_listen_socket.exchange(invalid_socket, std::memory_order_acq_rel);
+        if (closing_listen_fd != invalid_socket) {
+            close_socket(closing_listen_fd);
+        }
+#endif
 
         // Cancel & close all active client sessions before waking IOCP workers.
         // 在喚醒結束 IOCP 工作執行緒之前，先取消並關閉所有活躍連線。
@@ -504,12 +516,11 @@ public:
             CloseHandle(m_iocp);
             m_iocp = INVALID_HANDLE_VALUE;
         }
+        m_pool.reset();
 #else
-        if (m_poll_thread.joinable()) m_poll_thread.join();
+        m_pool.reset();
         m_multiplexer.reset();
 #endif
-
-        m_pool.reset();
     }
 
 private:
@@ -1387,9 +1398,9 @@ private:
         }
 
         if (!session) return;
-        if (session->closed.exchange(true, std::memory_order_acq_rel)) return;
 
 #if defined(HTTPLIB23_PLATFORM_WINDOWS)
+        if (session->closed.exchange(true, std::memory_order_acq_rel)) return;
         ::CancelIoEx(reinterpret_cast<HANDLE>(sock), NULL);
         close_socket(sock);
         {
@@ -1397,6 +1408,8 @@ private:
             clear_write_queue_locked(session);
         }
 #else
+        std::lock_guard<std::mutex> wlock(session->write_mutex);
+        if (session->closed.exchange(true, std::memory_order_acq_rel)) return;
         if (m_multiplexer) {
             m_multiplexer->remove_socket(sock);
         }
