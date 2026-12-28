@@ -38,6 +38,22 @@ httplib23::Client client3("api.example.com", 443);
 5. **智慧冪等指數退避重試**：預設 `max_retries = 3`；連線失敗前可重試，已送出後僅重試冪等方法（`GET`/`HEAD`/`PUT`/`DELETE`/`OPTIONS`），避免 `POST` 重複寫入（可透過 `set_retry_non_idempotent(true)` 覆寫）。
 6. **便捷方法擴充**：新增 `Head`、`Patch`、`Options`。
 
+```cpp
+// 支援 IPv6 方括號位址與鏈式連線池/逾時設定
+httplib23::Client client("http://[::1]:8080");
+client.set_connect_timeout(std::chrono::milliseconds(2000))
+      .set_read_timeout(std::chrono::milliseconds(3000))
+      .set_write_timeout(std::chrono::milliseconds(3000))
+      .set_keep_alive(true)
+      .set_max_retries(3)
+      .set_retry_non_idempotent(false)
+      .set_max_idle_connections(16);
+
+auto r1 = client.Get("/ping");
+auto r2 = client.Get("/ping");
+std::size_t reused = client.reused_connection_count(); // >= 1
+```
+
 ---
 
 ## 3. 發送 HTTP 請求 (Sending Requests)
@@ -78,7 +94,7 @@ if (post_res && post_res->status == 201) {
 }
 ```
 
-### 3.3 PUT 與 DELETE 請求
+### 3.3 PUT、DELETE、HEAD、PATCH 與 OPTIONS 請求
 
 ```cpp
 httplib23::Client client("127.0.0.1", 8080);
@@ -86,27 +102,31 @@ httplib23::Client client("127.0.0.1", 8080);
 // PUT 請求更新資源
 auto put_res = client.Put("/api/v1/users/42", R"({"name": "Updated Charlie"})");
 
+// PATCH 請求部分更新資源
+auto patch_res = client.Patch("/api/v1/users/42", R"({"role": "Admin"})");
+
 // DELETE 請求刪除資源
 auto del_res = client.Delete("/api/v1/users/42");
+
+// HEAD 請求 (自動略過回應 Body)
+auto head_res = client.Head("/api/v1/users/42");
+
+// OPTIONS 預檢請求
+auto options_res = client.Options("/api/v1/users");
 ```
 
 ### 3.4 底層通用請求方法 (`send_request`)
 
-對於其他 HTTP 動詞（如 `PATCH`, `OPTIONS`, `HEAD`）或需動態指定 Method 的情境，可直接使用 `send_request`：
+若需在執行期動態指定 `Method`，可直接使用 `send_request`：
 
 ```cpp
 httplib23::Client client("127.0.0.1", 8080);
 
-auto patch_res = client.send_request(
+auto res = client.send_request(
     httplib23::Method::PATCH,
     "/api/v1/users/42",
     R"({"role": "Admin"})",
     "application/json"
-);
-
-auto options_res = client.send_request(
-    httplib23::Method::OPTIONS,
-    "/api/v1/users"
 );
 ```
 
@@ -125,11 +145,11 @@ if (res) {
     int32_t status_code = res->status;
     const std::string& body = res->body;
     
-    // 存取回應標頭
-    auto content_type = res->headers.find("Content-Type");
-    if (content_type != res->headers.end()) {
-        std::cout << "Content-Type: " << content_type->second << "\n";
+    // 存取回應標頭 (不分大小寫；C++20+ get_header_view 為零配置透明查詢)
+    if (auto content_type = res->get_header_view("Content-Type")) {
+        std::cout << "Content-Type: " << *content_type << "\n";
     }
+    auto content_type_str = res->get_header("Content-Type");
 } else {
     // 獲取失敗原因 (例如："Failed to connect to host", "Failed to resolve host address")
     std::string err_msg = res.error();
