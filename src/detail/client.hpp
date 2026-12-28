@@ -156,8 +156,8 @@ private:
                     FD_ZERO(&wfds);
                     FD_SET(sock, &wfds);
                     struct timeval tv{};
-                    tv.tv_sec = static_cast<long>(m_options.connect_timeout.count() / 1000);
-                    tv.tv_usec = static_cast<long>((m_options.connect_timeout.count() % 1000) * 1000);
+                    tv.tv_sec = static_cast<decltype(tv.tv_sec)>(m_options.connect_timeout.count() / 1000);
+                    tv.tv_usec = static_cast<decltype(tv.tv_usec)>((m_options.connect_timeout.count() % 1000) * 1000);
 #if defined(HTTPLIB23_PLATFORM_WINDOWS)
                     const int sel = ::select(0, nullptr, &wfds, nullptr, &tv);
 #else

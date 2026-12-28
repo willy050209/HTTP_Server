@@ -1201,6 +1201,8 @@ void test_streaming_and_middlewares() {
     const std::string static_dir = "httplib23_static_test";
 #if defined(HTTPLIB23_PLATFORM_WINDOWS)
     ::CreateDirectoryA(static_dir.c_str(), NULL);
+#else
+    ::mkdir(static_dir.c_str(), 0755);
 #endif
     const std::string index_path = static_dir + "/hello.txt";
     const std::string static_body = "0123456789ABCDEF";
@@ -1401,6 +1403,8 @@ void test_streaming_and_middlewares() {
     std::remove(index_path.c_str());
 #if defined(HTTPLIB23_PLATFORM_WINDOWS)
     ::RemoveDirectoryA(static_dir.c_str());
+#else
+    ::rmdir(static_dir.c_str());
 #endif
     std::println("  -> SSE, WebSocket (RFC 6455) & Middleware tests passed!");
 }

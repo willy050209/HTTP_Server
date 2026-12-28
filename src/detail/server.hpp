@@ -26,7 +26,7 @@ public:
 
 private:
     NetworkContext m_net_ctx;
-    socket_t m_listen_socket = invalid_socket;
+    std::atomic<socket_t> m_listen_socket{invalid_socket};
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_accepting{false};
     std::atomic<std::size_t> m_active_connections{0};
@@ -244,31 +244,32 @@ public:
             ::freeaddrinfo(res);
         }
 
-        m_listen_socket = WSASocketW(bind_family, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
-        if (m_listen_socket == invalid_socket) {
+        const socket_t listen_fd = WSASocketW(bind_family, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
+        if (listen_fd == invalid_socket) {
             CloseHandle(m_iocp);
             m_iocp = INVALID_HANDLE_VALUE;
             return false;
         }
+        m_listen_socket.store(listen_fd, std::memory_order_release);
 
         BOOL reuse = TRUE;
-        setsockopt(m_listen_socket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+        setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
         if (bind_family == AF_INET6 && clean_host == "::") {
             DWORD v6only = 0;
-            ::setsockopt(m_listen_socket, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
+            ::setsockopt(listen_fd, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
         }
 
-        if (bind(m_listen_socket, reinterpret_cast<sockaddr*>(&bind_addr), bind_addr_len) == socket_error_val) {
-            close_socket(m_listen_socket);
-            m_listen_socket = invalid_socket;
+        if (bind(listen_fd, reinterpret_cast<sockaddr*>(&bind_addr), bind_addr_len) == socket_error_val) {
+            close_socket(listen_fd);
+            m_listen_socket.store(invalid_socket, std::memory_order_release);
             CloseHandle(m_iocp);
             m_iocp = INVALID_HANDLE_VALUE;
             return false;
         }
 
-        if (::listen(m_listen_socket, SOMAXCONN) == socket_error_val) {
-            close_socket(m_listen_socket);
-            m_listen_socket = invalid_socket;
+        if (::listen(listen_fd, SOMAXCONN) == socket_error_val) {
+            close_socket(listen_fd);
+            m_listen_socket.store(invalid_socket, std::memory_order_release);
             CloseHandle(m_iocp);
             m_iocp = INVALID_HANDLE_VALUE;
             return false;
@@ -276,26 +277,23 @@ public:
 
         m_running = true;
         m_accepting.store(true, std::memory_order_release);
-#if defined(HTTPLIB23_PLATFORM_WINDOWS)
         m_iocp_draining.store(false, std::memory_order_release);
         m_pending_io.store(0, std::memory_order_release);
         m_listen_family = bind_family;
-#endif
         m_pool = std::make_unique<ThreadPool>();
 
-#if defined(HTTPLIB23_PLATFORM_WINDOWS)
         if (!load_accept_extensions()) {
             m_running = false;
-            close_socket(m_listen_socket);
-            m_listen_socket = invalid_socket;
+            close_socket(listen_fd);
+            m_listen_socket.store(invalid_socket, std::memory_order_release);
             CloseHandle(m_iocp);
             m_iocp = INVALID_HANDLE_VALUE;
             return false;
         }
-        if (CreateIoCompletionPort(reinterpret_cast<HANDLE>(m_listen_socket), m_iocp, static_cast<ULONG_PTR>(m_listen_socket), 0) == NULL) {
+        if (CreateIoCompletionPort(reinterpret_cast<HANDLE>(listen_fd), m_iocp, static_cast<ULONG_PTR>(listen_fd), 0) == NULL) {
             m_running = false;
-            close_socket(m_listen_socket);
-            m_listen_socket = invalid_socket;
+            close_socket(listen_fd);
+            m_listen_socket.store(invalid_socket, std::memory_order_release);
             CloseHandle(m_iocp);
             m_iocp = INVALID_HANDLE_VALUE;
             return false;
@@ -318,29 +316,65 @@ public:
 
         m_watchdog_thread = std::thread([this]() { timeout_watchdog_loop(); });
         return true;
-#endif
 #else
-        m_listen_socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (m_listen_socket == invalid_socket) return false;
+        // Resolve bind address supporting IPv4, IPv6, Dual-Stack ("::" with IPV6_V6ONLY=0), and hostnames.
+        // 解析監聽位址，支援 IPv4、IPv6、雙棧（"::" 搭配 IPV6_V6ONLY=0）與主機名稱。
+        sockaddr_storage bind_addr{};
+        socklen_t bind_addr_len = 0;
+        int bind_family = AF_INET;
+        std::string clean_host = host;
+        if (clean_host.size() >= 2 && clean_host.front() == '[' && clean_host.back() == ']') {
+            clean_host = clean_host.substr(1, clean_host.size() - 2);
+        }
+
+        sockaddr_in addr4{};
+        sockaddr_in6 addr6{};
+        if (::inet_pton(AF_INET, clean_host.c_str(), &addr4.sin_addr) == 1) {
+            addr4.sin_family = AF_INET;
+            addr4.sin_port = htons(port);
+            std::memcpy(&bind_addr, &addr4, sizeof(addr4));
+            bind_addr_len = static_cast<socklen_t>(sizeof(addr4));
+            bind_family = AF_INET;
+        } else if (::inet_pton(AF_INET6, clean_host.c_str(), &addr6.sin6_addr) == 1) {
+            addr6.sin6_family = AF_INET6;
+            addr6.sin6_port = htons(port);
+            std::memcpy(&bind_addr, &addr6, sizeof(addr6));
+            bind_addr_len = static_cast<socklen_t>(sizeof(addr6));
+            bind_family = AF_INET6;
+        } else {
+            addrinfo hints{}, *res = nullptr;
+            hints.ai_family = AF_UNSPEC;
+            hints.ai_socktype = SOCK_STREAM;
+            hints.ai_protocol = IPPROTO_TCP;
+            hints.ai_flags = AI_PASSIVE;
+            const std::string port_str = std::to_string(port);
+            if (::getaddrinfo(clean_host.empty() ? nullptr : clean_host.c_str(), port_str.c_str(), &hints, &res) != 0 || !res) {
+                return false;
+            }
+            std::memcpy(&bind_addr, res->ai_addr, res->ai_addrlen);
+            bind_addr_len = static_cast<socklen_t>(res->ai_addrlen);
+            bind_family = res->ai_family;
+            ::freeaddrinfo(res);
+        }
+
+        const socket_t listen_fd = ::socket(bind_family, SOCK_STREAM, IPPROTO_TCP);
+        if (listen_fd == invalid_socket) return false;
 
         int reuse = 1;
-        ::setsockopt(m_listen_socket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-        set_nonblocking(m_listen_socket);
+        ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+        if (bind_family == AF_INET6 && clean_host == "::") {
+            int v6only = 0;
+            ::setsockopt(listen_fd, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
+        }
+        set_nonblocking(listen_fd);
 
-        sockaddr_in server_addr{};
-        server_addr.sin_family = AF_INET;
-        server_addr.sin_port = htons(port);
-        inet_pton(AF_INET, host.c_str(), &server_addr.sin_addr);
-
-        if (::bind(m_listen_socket, reinterpret_cast<sockaddr*>(&server_addr), sizeof(server_addr)) == socket_error_val) {
-            close_socket(m_listen_socket);
-            m_listen_socket = invalid_socket;
+        if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&bind_addr), bind_addr_len) == socket_error_val) {
+            close_socket(listen_fd);
             return false;
         }
 
-        if (::listen(m_listen_socket, SOMAXCONN) == socket_error_val) {
-            close_socket(m_listen_socket);
-            m_listen_socket = invalid_socket;
+        if (::listen(listen_fd, SOMAXCONN) == socket_error_val) {
+            close_socket(listen_fd);
             return false;
         }
 
@@ -353,18 +387,14 @@ public:
 #elif defined(HTTPLIB23_PLATFORM_MACOS)
         m_multiplexer = std::make_unique<detail::KqueueMultiplexer>();
 #endif
-        if (!m_multiplexer || !m_multiplexer->add_socket(m_listen_socket)) {
-            close_socket(m_listen_socket);
-            m_listen_socket = invalid_socket;
+        if (!m_multiplexer || !m_multiplexer->add_socket(listen_fd)) {
+            close_socket(listen_fd);
             return false;
         }
 
+        m_listen_socket.store(listen_fd, std::memory_order_release);
         m_running = true;
         m_accepting.store(true, std::memory_order_release);
-#if defined(HTTPLIB23_PLATFORM_WINDOWS)
-        m_iocp_draining.store(false, std::memory_order_release);
-        m_pending_io.store(0, std::memory_order_release);
-#endif
         m_pool = std::make_unique<ThreadPool>();
         m_poll_thread = std::thread([this]() { posix_poll_loop(); });
         m_watchdog_thread = std::thread([this]() { timeout_watchdog_loop(); });
@@ -383,9 +413,14 @@ public:
         // Phase 1: stop accepting new connections while workers finish in-flight requests.
         // 階段 1：停止接受新連線，讓工作執行緒繼續完成進行中的請求與回應。
         m_accepting.store(false, std::memory_order_release);
-        if (m_listen_socket != invalid_socket) {
-            close_socket(m_listen_socket);
-            m_listen_socket = invalid_socket;
+        const socket_t listen_fd = m_listen_socket.exchange(invalid_socket, std::memory_order_acq_rel);
+        if (listen_fd != invalid_socket) {
+#if !defined(HTTPLIB23_PLATFORM_WINDOWS)
+            if (m_multiplexer) {
+                m_multiplexer->remove_socket(listen_fd);
+            }
+#endif
+            close_socket(listen_fd);
         }
 
         if (drain_timeout.count() > 0) {
@@ -478,40 +513,6 @@ public:
     }
 
 private:
-#if defined(HTTPLIB23_PLATFORM_WINDOWS)
-    auto load_accept_extensions() noexcept -> bool {
-        GUID accept_ex_guid = WSAID_ACCEPTEX;
-        DWORD bytes = 0;
-        if (::WSAIoctl(m_listen_socket, SIO_GET_EXTENSION_FUNCTION_POINTER,
-                       &accept_ex_guid, sizeof(accept_ex_guid),
-                       &m_fn_accept_ex, sizeof(m_fn_accept_ex),
-                       &bytes, NULL, NULL) == SOCKET_ERROR || !m_fn_accept_ex) {
-            return false;
-        }
-        GUID addrs_guid = WSAID_GETACCEPTEXSOCKADDRS;
-        if (::WSAIoctl(m_listen_socket, SIO_GET_EXTENSION_FUNCTION_POINTER,
-                       &addrs_guid, sizeof(addrs_guid),
-                       &m_fn_get_accept_ex_sockaddrs, sizeof(m_fn_get_accept_ex_sockaddrs),
-                       &bytes, NULL, NULL) == SOCKET_ERROR || !m_fn_get_accept_ex_sockaddrs) {
-            return false;
-        }
-        GUID tf_guid = WSAID_TRANSMITFILE;
-        ::WSAIoctl(m_listen_socket, SIO_GET_EXTENSION_FUNCTION_POINTER,
-                   &tf_guid, sizeof(tf_guid),
-                   &m_fn_transmit_file, sizeof(m_fn_transmit_file),
-                   &bytes, NULL, NULL);
-        return true;
-    }
-
-    static auto clear_write_queue_locked(const std::shared_ptr<ConnectionSession>& session) noexcept -> void {
-        for (auto& ch : session->write_queue) {
-            ch.close_file_handle();
-        }
-        session->write_queue.clear();
-        session->write_in_progress = false;
-        session->is_writing.store(false, std::memory_order_release);
-    }
-
     static auto format_sockaddr_ip(const sockaddr* addr) -> std::string {
         if (!addr) return "";
         char ip_buf[INET6_ADDRSTRLEN]{};
@@ -529,128 +530,62 @@ private:
         return "";
     }
 
-    auto post_accept(AcceptContext* ctx) noexcept -> void {
-        if (!ctx || !m_accepting.load(std::memory_order_acquire) || m_listen_socket == invalid_socket) return;
-
-        const socket_t accept_sock = ::WSASocketW(m_listen_family, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
-        if (accept_sock == invalid_socket) return;
-
-        ZeroMemory(&ctx->ov.overlapped, sizeof(OVERLAPPED));
-        ctx->ov.op_type = IOOperation::ACCEPT;
-        ctx->ov.ctx = ctx;
-        ctx->accept_socket = accept_sock;
-        m_pending_io.fetch_add(1, std::memory_order_acq_rel);
-
-        DWORD bytes_received = 0;
-        const DWORD addr_len = static_cast<DWORD>(AcceptContext::ADDR_SLOT_SIZE);
-        const BOOL ok = m_fn_accept_ex(
-            m_listen_socket,
-            accept_sock,
-            ctx->addr_buf,
-            0,
-            addr_len,
-            addr_len,
-            &bytes_received,
-            &ctx->ov.overlapped
-        );
-
-        if (!ok && ::WSAGetLastError() != ERROR_IO_PENDING) {
-            m_pending_io.fetch_sub(1, std::memory_order_acq_rel);
-            close_socket(accept_sock);
-            ctx->accept_socket = invalid_socket;
-        }
+#if !defined(HTTPLIB23_PLATFORM_WINDOWS)
+    static auto wait_socket_writable(const socket_t sock, const int timeout_ms) noexcept -> bool {
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(sock, &wfds);
+        struct timeval tv{};
+        tv.tv_sec = static_cast<decltype(tv.tv_sec)>(timeout_ms / 1000);
+        tv.tv_usec = static_cast<decltype(tv.tv_usec)>((timeout_ms % 1000) * 1000);
+        const int rc = ::select(sock + 1, nullptr, &wfds, nullptr, &tv);
+        return rc > 0;
     }
 
-    auto handle_accept_completion(AcceptContext* ctx, const BOOL result) noexcept -> void {
-        const socket_t client_socket = ctx->accept_socket;
-        ctx->accept_socket = invalid_socket;
+    static auto write_iov_all(const socket_t sock, const char* hdr, const std::size_t hdr_len, const char* body, const std::size_t body_len) noexcept -> bool {
+        struct iovec iov[2];
+        int iov_idx = 0;
+        iov[0].iov_base = const_cast<char*>(hdr);
+        iov[0].iov_len = hdr_len;
+        iov[1].iov_base = const_cast<char*>(body);
+        iov[1].iov_len = body_len;
 
-        std::string remote_ip;
-        if (result && m_running.load(std::memory_order_acquire) && client_socket != invalid_socket) {
-            sockaddr* local_addr = nullptr;
-            sockaddr* remote_addr = nullptr;
-            int local_len = 0;
-            int remote_len = 0;
-            const DWORD slot = static_cast<DWORD>(AcceptContext::ADDR_SLOT_SIZE);
-            m_fn_get_accept_ex_sockaddrs(ctx->addr_buf, 0, slot, slot, &local_addr, &local_len, &remote_addr, &remote_len);
-            remote_ip = format_sockaddr_ip(remote_addr);
-        }
+        while (iov_idx < 2 && iov[iov_idx].iov_len == 0) ++iov_idx;
 
-        // Re-post AcceptEx immediately to keep the accept pipeline full.
-        // 立即重新投遞 AcceptEx 以維持高併發連線接收管線飽滿。
-        if (m_accepting.load(std::memory_order_acquire)) {
-            post_accept(ctx);
-        }
-
-        if (!result || !m_accepting.load(std::memory_order_acquire) || client_socket == invalid_socket) {
-            if (client_socket != invalid_socket) {
-                close_socket(client_socket);
+        int eagain_waits = 0;
+        while (iov_idx < 2) {
+            const ssize_t n = ::writev(sock, iov + iov_idx, 2 - iov_idx);
+            if (n > 0) {
+                eagain_waits = 0;
+                std::size_t rem = static_cast<std::size_t>(n);
+                while (iov_idx < 2 && rem > 0) {
+                    if (rem < iov[iov_idx].iov_len) {
+                        iov[iov_idx].iov_base = static_cast<char*>(iov[iov_idx].iov_base) + rem;
+                        iov[iov_idx].iov_len -= rem;
+                        rem = 0;
+                    } else {
+                        rem -= iov[iov_idx].iov_len;
+                        iov[iov_idx].iov_len = 0;
+                        ++iov_idx;
+                    }
+                }
+            } else if (n < 0) {
+                const int err = get_last_socket_error();
+                if (err == EINTR) continue;
+                if (err == EAGAIN || err == EWOULDBLOCK) {
+                    if (++eagain_waits > 100 || !wait_socket_writable(sock, 100)) {
+                        return false;
+                    }
+                    continue;
+                }
+                return false;
+            } else {
+                return false;
             }
-            return;
         }
-
-        // Update accepted socket context before any send/shutdown (required for AcceptEx sockets).
-        // 在任何 send/shutdown 之前先呼叫 SO_UPDATE_ACCEPT_CONTEXT（AcceptEx 必須）。
-        ::setsockopt(client_socket, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
-                     reinterpret_cast<const char*>(&m_listen_socket), sizeof(m_listen_socket));
-
-        // Connection limit backpressure: reject excess connections immediately with 503.
-        // 連線上限背壓防護：超出 max_connections 時立即回傳 503 並關閉連線。
-        if (m_limits.max_connections > 0 &&
-            m_active_connections.load(std::memory_order_acquire) >= m_limits.max_connections) {
-            static constexpr char RESP_503[] =
-                "HTTP/1.1 503 Service Unavailable\r\n"
-                "Content-Type: text/plain\r\n"
-                "Content-Length: 19\r\n"
-                "Connection: close\r\n\r\n"
-                "Service Unavailable";
-            ::send(client_socket, RESP_503, static_cast<int>(sizeof(RESP_503) - 1), 0);
-            ::shutdown(client_socket, SD_SEND);
-            close_socket(client_socket);
-            return;
-        }
-
-        int nodelay = 1;
-        ::setsockopt(client_socket, IPPROTO_TCP, TCP_NODELAY,
-                     reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-
-        if (CreateIoCompletionPort(reinterpret_cast<HANDLE>(client_socket), m_iocp,
-                                   static_cast<ULONG_PTR>(client_socket), 0) == NULL) {
-            close_socket(client_socket);
-            return;
-        }
-
-        auto session = m_session_pool->acquire(client_socket);
-        session->remote_ip = std::move(remote_ip);
-
-        // Skip IOCP queue wake-up when WSARecv/WSASend completes synchronously.
-        // 當 WSARecv/WSASend 同步完成時略過 IOCP 佇列喚醒以降低執行緒切換成本。
-        if (::SetFileCompletionNotificationModes(
-                reinterpret_cast<HANDLE>(client_socket),
-                FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE) != 0) {
-            session->skip_iocp_on_success = true;
-        }
-
-        session->read_io.ov.op_type = IOOperation::READ;
-        session->read_io.ov.ctx = &session->read_io;
-        session->read_io.op_type = IOOperation::READ;
-        session->read_io.socket = client_socket;
-        session->read_io.wsa_bufs[0].buf = session->read_io.buffer;
-        session->read_io.wsa_bufs[0].len = static_cast<ULONG>(sizeof(session->read_io.buffer));
-
-        session->write_io.ov.op_type = IOOperation::WRITE;
-        session->write_io.ov.ctx = &session->write_io;
-        session->write_io.op_type = IOOperation::WRITE;
-        session->write_io.socket = client_socket;
-
-        {
-            std::lock_guard<std::mutex> lock(m_session_mutex);
-            m_sessions[client_socket] = session;
-            m_active_connections.fetch_add(1, std::memory_order_acq_rel);
-        }
-
-        post_read_loop(session);
+        return true;
     }
+#endif
 
     auto send_raw_bytes(const std::shared_ptr<ConnectionSession>& session, std::string bytes, const bool close_after = false) noexcept -> bool {
         if (!session || session->closed.load(std::memory_order_acquire)) return false;
@@ -662,17 +597,18 @@ private:
         enqueue_write(session, std::move(chunk));
         return true;
 #else
-        std::size_t total = 0;
-        while (total < bytes.size()) {
-            const ssize_t n = ::send(session->socket, bytes.data() + total, bytes.size() - total, 0);
-            if (n <= 0) return false;
-            total += static_cast<std::size_t>(n);
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> lock(session->write_mutex);
+            if (!session->closed.load(std::memory_order_acquire)) {
+                ok = write_iov_all(session->socket, bytes.data(), bytes.size(), nullptr, 0);
+            }
         }
         if (close_after) {
             ::shutdown(session->socket, SHUT_WR);
             remove_session(session->socket);
         }
-        return true;
+        return ok;
 #endif
     }
 
@@ -781,9 +717,7 @@ private:
                     session->keep_alive = inspect.keep_alive;
 
                     if (inspect.expect_continue) {
-                        WriteChunk cont;
-                        cont.header = "HTTP/1.1 100 Continue\r\n\r\n";
-                        enqueue_write(session, std::move(cont));
+                        send_raw_bytes(session, "HTTP/1.1 100 Continue\r\n\r\n", false);
                     }
                 } else {
                     if (session->rx_buffer.size() > m_limits.max_header_size) {
@@ -881,6 +815,167 @@ private:
             }
         }
         return !should_disconnect;
+    }
+
+#if defined(HTTPLIB23_PLATFORM_WINDOWS)
+    auto load_accept_extensions() noexcept -> bool {
+        const socket_t listen_fd = m_listen_socket.load(std::memory_order_acquire);
+        if (listen_fd == invalid_socket) return false;
+        GUID accept_ex_guid = WSAID_ACCEPTEX;
+        DWORD bytes = 0;
+        if (::WSAIoctl(listen_fd, SIO_GET_EXTENSION_FUNCTION_POINTER,
+                       &accept_ex_guid, sizeof(accept_ex_guid),
+                       &m_fn_accept_ex, sizeof(m_fn_accept_ex),
+                       &bytes, NULL, NULL) == SOCKET_ERROR || !m_fn_accept_ex) {
+            return false;
+        }
+        GUID addrs_guid = WSAID_GETACCEPTEXSOCKADDRS;
+        if (::WSAIoctl(listen_fd, SIO_GET_EXTENSION_FUNCTION_POINTER,
+                       &addrs_guid, sizeof(addrs_guid),
+                       &m_fn_get_accept_ex_sockaddrs, sizeof(m_fn_get_accept_ex_sockaddrs),
+                       &bytes, NULL, NULL) == SOCKET_ERROR || !m_fn_get_accept_ex_sockaddrs) {
+            return false;
+        }
+        GUID tf_guid = WSAID_TRANSMITFILE;
+        ::WSAIoctl(listen_fd, SIO_GET_EXTENSION_FUNCTION_POINTER,
+                   &tf_guid, sizeof(tf_guid),
+                   &m_fn_transmit_file, sizeof(m_fn_transmit_file),
+                   &bytes, NULL, NULL);
+        return true;
+    }
+
+    static auto clear_write_queue_locked(const std::shared_ptr<ConnectionSession>& session) noexcept -> void {
+        for (auto& ch : session->write_queue) {
+            ch.close_file_handle();
+        }
+        session->write_queue.clear();
+        session->write_in_progress = false;
+        session->is_writing.store(false, std::memory_order_release);
+    }
+
+    auto post_accept(AcceptContext* ctx) noexcept -> void {
+        const socket_t listen_fd = m_listen_socket.load(std::memory_order_acquire);
+        if (!ctx || !m_accepting.load(std::memory_order_acquire) || listen_fd == invalid_socket) return;
+
+        const socket_t accept_sock = ::WSASocketW(m_listen_family, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
+        if (accept_sock == invalid_socket) return;
+
+        ZeroMemory(&ctx->ov.overlapped, sizeof(OVERLAPPED));
+        ctx->ov.op_type = IOOperation::ACCEPT;
+        ctx->ov.ctx = ctx;
+        ctx->accept_socket = accept_sock;
+        m_pending_io.fetch_add(1, std::memory_order_acq_rel);
+
+        DWORD bytes_received = 0;
+        const DWORD addr_len = static_cast<DWORD>(AcceptContext::ADDR_SLOT_SIZE);
+        const BOOL ok = m_fn_accept_ex(
+            listen_fd,
+            accept_sock,
+            ctx->addr_buf,
+            0,
+            addr_len,
+            addr_len,
+            &bytes_received,
+            &ctx->ov.overlapped
+        );
+
+        if (!ok && ::WSAGetLastError() != ERROR_IO_PENDING) {
+            m_pending_io.fetch_sub(1, std::memory_order_acq_rel);
+            close_socket(accept_sock);
+            ctx->accept_socket = invalid_socket;
+        }
+    }
+
+    auto handle_accept_completion(AcceptContext* ctx, const BOOL result) noexcept -> void {
+        const socket_t client_socket = ctx->accept_socket;
+        ctx->accept_socket = invalid_socket;
+
+        std::string remote_ip;
+        if (result && m_running.load(std::memory_order_acquire) && client_socket != invalid_socket) {
+            sockaddr* local_addr = nullptr;
+            sockaddr* remote_addr = nullptr;
+            int local_len = 0;
+            int remote_len = 0;
+            const DWORD slot = static_cast<DWORD>(AcceptContext::ADDR_SLOT_SIZE);
+            m_fn_get_accept_ex_sockaddrs(ctx->addr_buf, 0, slot, slot, &local_addr, &local_len, &remote_addr, &remote_len);
+            remote_ip = format_sockaddr_ip(remote_addr);
+        }
+
+        // Re-post AcceptEx immediately to keep the accept pipeline full.
+        // 立即重新投遞 AcceptEx 以維持高併發連線接收管線飽滿。
+        if (m_accepting.load(std::memory_order_acquire)) {
+            post_accept(ctx);
+        }
+
+        const socket_t listen_fd = m_listen_socket.load(std::memory_order_acquire);
+        if (!result || !m_accepting.load(std::memory_order_acquire) || client_socket == invalid_socket || listen_fd == invalid_socket) {
+            if (client_socket != invalid_socket) {
+                close_socket(client_socket);
+            }
+            return;
+        }
+
+        // Update accepted socket context before any send/shutdown (required for AcceptEx sockets).
+        // 在任何 send/shutdown 之前先呼叫 SO_UPDATE_ACCEPT_CONTEXT（AcceptEx 必須）。
+        ::setsockopt(client_socket, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
+                     reinterpret_cast<const char*>(&listen_fd), sizeof(listen_fd));
+
+        // Connection limit backpressure: reject excess connections immediately with 503.
+        // 連線上限背壓防護：超出 max_connections 時立即回傳 503 並關閉連線。
+        if (m_limits.max_connections > 0 &&
+            m_active_connections.load(std::memory_order_acquire) >= m_limits.max_connections) {
+            static constexpr char RESP_503[] =
+                "HTTP/1.1 503 Service Unavailable\r\n"
+                "Content-Type: text/plain\r\n"
+                "Content-Length: 19\r\n"
+                "Connection: close\r\n\r\n"
+                "Service Unavailable";
+            ::send(client_socket, RESP_503, static_cast<int>(sizeof(RESP_503) - 1), 0);
+            ::shutdown(client_socket, SD_SEND);
+            close_socket(client_socket);
+            return;
+        }
+
+        int nodelay = 1;
+        ::setsockopt(client_socket, IPPROTO_TCP, TCP_NODELAY,
+                     reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+
+        if (CreateIoCompletionPort(reinterpret_cast<HANDLE>(client_socket), m_iocp,
+                                   static_cast<ULONG_PTR>(client_socket), 0) == NULL) {
+            close_socket(client_socket);
+            return;
+        }
+
+        auto session = m_session_pool->acquire(client_socket);
+        session->remote_ip = std::move(remote_ip);
+
+        // Skip IOCP queue wake-up when WSARecv/WSASend completes synchronously.
+        // 當 WSARecv/WSASend 同步完成時略過 IOCP 佇列喚醒以降低執行緒切換成本。
+        if (::SetFileCompletionNotificationModes(
+                reinterpret_cast<HANDLE>(client_socket),
+                FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE) != 0) {
+            session->skip_iocp_on_success = true;
+        }
+
+        session->read_io.ov.op_type = IOOperation::READ;
+        session->read_io.ov.ctx = &session->read_io;
+        session->read_io.op_type = IOOperation::READ;
+        session->read_io.socket = client_socket;
+        session->read_io.wsa_bufs[0].buf = session->read_io.buffer;
+        session->read_io.wsa_bufs[0].len = static_cast<ULONG>(sizeof(session->read_io.buffer));
+
+        session->write_io.ov.op_type = IOOperation::WRITE;
+        session->write_io.ov.ctx = &session->write_io;
+        session->write_io.op_type = IOOperation::WRITE;
+        session->write_io.socket = client_socket;
+
+        {
+            std::lock_guard<std::mutex> lock(m_session_mutex);
+            m_sessions[client_socket] = session;
+            m_active_connections.fetch_add(1, std::memory_order_acq_rel);
+        }
+
+        post_read_loop(session);
     }
 
     // Iterative WSARecv loop handling FILE_SKIP_COMPLETION_PORT_ON_SUCCESS without recursion.
@@ -1161,12 +1256,13 @@ private:
             m_multiplexer->poll_events(50, [this](socket_t fd, bool is_read, bool /*is_write*/) {
                 if (!m_running) return;
 
-                if (fd == m_listen_socket) {
+                const socket_t listen_fd = m_listen_socket.load(std::memory_order_acquire);
+                if (listen_fd != invalid_socket && fd == listen_fd) {
                     if (is_read) {
-                        while (true) {
-                            sockaddr_in client_addr{};
+                        while (m_accepting.load(std::memory_order_acquire)) {
+                            sockaddr_storage client_addr{};
                             socklen_t addr_len = sizeof(client_addr);
-                            const socket_t client_sock = ::accept(m_listen_socket, reinterpret_cast<sockaddr*>(&client_addr), &addr_len);
+                            const socket_t client_sock = ::accept(listen_fd, reinterpret_cast<sockaddr*>(&client_addr), &addr_len);
                             if (client_sock == invalid_socket) {
                                 break;
                             }
@@ -1187,13 +1283,14 @@ private:
                                     "Content-Length: 19\r\n"
                                     "Connection: close\r\n\r\n"
                                     "Service Unavailable";
-                                const ssize_t sent = ::send(client_sock, RESP_503, sizeof(RESP_503) - 1, 0);
-                                (void)sent;
+                                write_iov_all(client_sock, RESP_503, sizeof(RESP_503) - 1, nullptr, 0);
+                                ::shutdown(client_sock, SHUT_WR);
                                 close_socket(client_sock);
                                 continue;
                             }
 
                             auto session = m_session_pool->acquire(client_sock);
+                            session->remote_ip = format_sockaddr_ip(reinterpret_cast<const sockaddr*>(&client_addr));
                             {
                                 std::lock_guard<std::mutex> lock(m_session_mutex);
                                 m_sessions[client_sock] = session;
@@ -1216,102 +1313,31 @@ private:
 
                         if (!session) return;
 
-                        session->touch();
                         char buf[8192];
                         bool client_closed = false;
 
                         while (true) {
                             const ssize_t bytes_read = ::recv(fd, buf, sizeof(buf), 0);
                             if (bytes_read > 0) {
-                                if (session->is_websocket) {
-                                    if (!process_ws_bytes(session, buf, static_cast<std::size_t>(bytes_read))) {
-                                        client_closed = true;
-                                        break;
-                                    }
-                                    continue;
+                                if (!process_read_bytes(session, buf, static_cast<std::size_t>(bytes_read))) {
+                                    client_closed = true;
+                                    break;
                                 }
-                                session->rx_buffer.append(buf, bytes_read);
                             } else if (bytes_read == 0) {
                                 client_closed = true;
                                 break;
                             } else {
                                 const int err = get_last_socket_error();
+                                if (err == EINTR) continue;
                                 if (err == EAGAIN || err == EWOULDBLOCK) {
                                     break;
-                                } else {
-                                    client_closed = true;
-                                    break;
                                 }
+                                client_closed = true;
+                                break;
                             }
                         }
 
                         if (client_closed) {
-                            remove_session(fd);
-                            return;
-                        }
-                        if (session->is_websocket) {
-                            return;
-                        }
-
-                        bool should_disconnect = false;
-                        while (true) {
-                            const std::string_view rx_sv(session->rx_buffer);
-                            
-                            if (!session->header_parsed) {
-                                const size_t header_end = rx_sv.find("\r\n\r\n");
-                                if (header_end != std::string_view::npos) {
-                                    session->header_length = header_end + 4;
-                                    if (session->header_length > m_limits.max_header_size) {
-                                        send_error_response(session, 413, "Header Size Exceeds Limit", true);
-                                        should_disconnect = true;
-                                        break;
-                                    }
-                                    const std::string_view header_sv = rx_sv.substr(0, header_end);
-                                    const auto inspect = detail::inspect_request_headers(header_sv, m_limits);
-                                    if (inspect.error_status != 0) {
-                                        send_error_response(session, inspect.error_status, inspect.error_message, true);
-                                        should_disconnect = true;
-                                        break;
-                                    }
-                                    session->header_parsed = true;
-                                    session->content_length = inspect.content_length;
-                                    session->keep_alive = inspect.keep_alive;
-                                } else {
-                                    if (session->rx_buffer.size() > m_limits.max_header_size) {
-                                        send_error_response(session, 413, "Header Size Exceeds Limit", true);
-                                        should_disconnect = true;
-                                    }
-                                    break;
-                                }
-                            }
-
-                            if (session->header_parsed) {
-                                const size_t total_expected = session->header_length + session->content_length;
-                                if (session->rx_buffer.size() >= total_expected) {
-                                    std::string full_request = session->rx_buffer.substr(0, total_expected);
-                                    session->rx_buffer.erase(0, total_expected);
-                                    if (session->rx_buffer.empty() && session->rx_buffer.capacity() > m_limits.rx_buffer_shrink_threshold) {
-                                        std::string fresh;
-                                        fresh.reserve(4096);
-                                        session->rx_buffer.swap(fresh);
-                                    }
-                                    const bool keep = session->keep_alive;
-                                    session->header_parsed = false;
-                                    session->content_length = 0;
-                                    session->header_length = 0;
-
-                                    handle_http_request(session, full_request, keep);
-                                    if (!keep) {
-                                        should_disconnect = true;
-                                        break;
-                                    }
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-
-                        if (should_disconnect) {
                             remove_session(fd);
                         }
                     }
@@ -1488,51 +1514,6 @@ private:
     }
 #endif
 
-    HTTPLIB23_NODISCARD static size_t parse_content_length(const string_view header_sv) noexcept {
-        size_t pos = 0;
-        while (pos < header_sv.size()) {
-            size_t line_end = header_sv.find("\r\n", pos);
-            if (line_end == string_view::npos) line_end = header_sv.size();
-            const string_view line = header_sv.substr(pos, line_end - pos);
-            const size_t colon = line.find(':');
-            if (colon != string_view::npos) {
-                const string_view key = detail::trim(line.substr(0, colon));
-                if (CaseInsensitiveCompare{}(key, "Content-Length")) {
-                    const string_view val = detail::trim(line.substr(colon + 1));
-                    size_t len = 0;
-                    const auto res = compat::from_chars(val.data(), val.data() + val.size(), len);
-                    if (res.ec == std::errc{}) return len;
-                }
-            }
-            pos = line_end + 2;
-        }
-        return 0;
-    }
-
-    HTTPLIB23_NODISCARD static bool parse_keep_alive(const string_view header_sv) noexcept {
-        size_t pos = 0;
-        while (pos < header_sv.size()) {
-            size_t line_end = header_sv.find("\r\n", pos);
-            if (line_end == string_view::npos) line_end = header_sv.size();
-            const string_view line = header_sv.substr(pos, line_end - pos);
-            const size_t colon = line.find(':');
-            if (colon != string_view::npos) {
-                const string_view key = detail::trim(line.substr(0, colon));
-                if (CaseInsensitiveCompare{}(key, "Connection")) {
-                    const string_view val = detail::trim(line.substr(colon + 1));
-                    if (CaseInsensitiveCompare{}(val, "close")) {
-                        return false;
-                    }
-                    if (CaseInsensitiveCompare{}(val, "keep-alive")) {
-                        return true;
-                    }
-                }
-            }
-            pos = line_end + 2;
-        }
-        return true;
-    }
-
     auto send_error_response(const std::shared_ptr<ConnectionSession>& session, const int32_t status_code, const string_view msg, const bool close_after = false) noexcept -> void {
         if (!session) return;
         Response res;
@@ -1577,14 +1558,12 @@ private:
                 body_buf = std::move(res.body);
             }
         }
-        struct iovec iov[2];
-        iov[0].iov_base = const_cast<char*>(header_buf.data());
-        iov[0].iov_len = header_buf.size();
-        iov[1].iov_base = const_cast<char*>(body_buf.data());
-        iov[1].iov_len = body_buf.size();
-
-        const ssize_t bytes_written = ::writev(session->socket, iov, 2);
-        (void)bytes_written;
+        {
+            std::lock_guard<std::mutex> lock(session->write_mutex);
+            if (!session->closed.load(std::memory_order_acquire)) {
+                (void)write_iov_all(session->socket, header_buf.data(), header_buf.size(), body_buf.data(), body_buf.size());
+            }
+        }
         if (!keep_alive_override) {
             ::shutdown(session->socket, SHUT_WR);
             remove_session(session->socket);

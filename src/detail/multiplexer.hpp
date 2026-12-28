@@ -219,7 +219,7 @@ public:
                 struct io_uring_cqe* cqe = &m_cqes[head & m_cq_mask];
                 if (cqe->user_data != 0 && cqe->res > 0) {
                     const socket_t sock = static_cast<socket_t>(cqe->user_data);
-                    if (m_active_sockets.contains(sock)) {
+                    if (m_active_sockets.find(sock) != m_active_sockets.end()) {
                         const bool is_read = (cqe->res & POLLIN) != 0;
                         const bool is_write = (cqe->res & POLLOUT) != 0;
                         events_to_dispatch.push_back({sock, is_read, is_write});
@@ -237,7 +237,7 @@ public:
             
             // Re-arm active socket poll
             std::lock_guard<std::mutex> lock(m_mutex);
-            if (m_active_sockets.contains(ev.sock)) {
+            if (m_active_sockets.find(ev.sock) != m_active_sockets.end()) {
                 uint32_t tail = *m_sq_ktail;
                 uint32_t index = tail & m_sq_mask;
                 struct io_uring_sqe* sqe = &m_sqes[index];

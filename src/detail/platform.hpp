@@ -85,8 +85,8 @@
     #endif
 
     using socket_t = int;
-    inline constexpr socket_t invalid_socket = -1;
-    inline constexpr int socket_error_val = -1;
+    static constexpr socket_t invalid_socket = -1;
+    static constexpr int socket_error_val = -1;
 
     inline void close_socket(socket_t s) noexcept {
         if (s != invalid_socket) {

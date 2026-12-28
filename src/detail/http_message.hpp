@@ -30,7 +30,7 @@ struct Request {
     /// 依據鍵值查詢標頭值（C++20+ 採用透明零配置查詢）。
     /// </summary>
     COMPAT_NODISCARD auto get_header_view(const string_view key) const noexcept -> optional<string_view> {
-#if defined(HTTPLIB23_CPP20)
+#if defined(HTTPLIB23_CPP20) && defined(__cpp_lib_generic_unordered_lookup)
         const auto it = headers.find(key);
 #else
         const auto it = headers.find(std::string(key));
@@ -135,7 +135,7 @@ struct Response {
     }
 
     COMPAT_NODISCARD auto get_header_view(const string_view key) const noexcept -> optional<string_view> {
-#if defined(HTTPLIB23_CPP20)
+#if defined(HTTPLIB23_CPP20) && defined(__cpp_lib_generic_unordered_lookup)
         const auto it = headers.find(key);
 #else
         const auto it = headers.find(std::string(key));
