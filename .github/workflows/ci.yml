@@ -7,51 +7,86 @@ on:
     branches: [ "main", "master" ]
 
 jobs:
-  build-and-test:
-    name: Build on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+  amalgamation-check:
+    name: Verify Single-Header Amalgamation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python scripts/amalgamate.py --check
+
+  windows-msvc:
+    name: Windows MSVC (C++14/17/20/23 + CMake)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Run 4-standard MSVC test matrix
+        shell: cmd
+        run: build_and_test.bat
+      - name: Configure, Build and Test with CMake
+        run: |
+          cmake -B build/cmake-ci -DCMAKE_BUILD_TYPE=Release -DHTTPLIB23_BUILD_TESTS=ON
+          cmake --build build/cmake-ci --config Release
+          ctest --test-dir build/cmake-ci -C Release --output-on-failure
+
+  linux-matrix:
+    name: Linux (${{ matrix.compiler }} / ${{ matrix.std }})
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
-
+        compiler: [g++, clang++]
+        std: [c++14, c++17, c++20, c++23]
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - name: Install compilers
+        run: |
+          if [ "${{ matrix.compiler }}" = "clang++" ]; then
+            sudo apt-get update && sudo apt-get install -y clang
+          fi
+      - name: Build & Test (epoll)
+        run: |
+          ${{ matrix.compiler }} -std=${{ matrix.std }} -O2 -pthread -Wall -Wextra src/test_runner.cpp -Iinclude -o build_test_epoll
+          ./build_test_epoll
+      - name: Build & Test (io_uring C++23)
+        if: matrix.std == 'c++23' && matrix.compiler == 'g++'
+        run: |
+          g++ -std=c++23 -O2 -pthread -DHTTPLIB23_USE_IO_URING=1 src/test_runner.cpp -Iinclude -o build_test_uring
+          ./build_test_uring
 
-    # 1. Windows (MSVC C++23 / IOCP)
-    - name: Set up MSVC environment
-      if: runner.os == 'Windows'
-      uses: ilammy/msvc-dev-cmd@v1
+  linux-sanitizers-and-fuzz:
+    name: Linux Clang ASan/UBSan/TSan & libFuzzer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: ASan + UBSan
+        run: |
+          clang++ -std=c++23 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -pthread src/test_runner.cpp -Iinclude -o build_test_asan
+          ./build_test_asan
+      - name: TSan
+        run: |
+          clang++ -std=c++23 -O1 -g -fno-omit-frame-pointer -fsanitize=thread -pthread src/test_runner.cpp -Iinclude -o build_test_tsan
+          ./build_test_tsan
+      - name: libFuzzer smoke runs
+        run: |
+          for target in fuzz_http_parser fuzz_router fuzz_url_decoder; do
+            clang++ -std=c++23 -O1 -g -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined fuzz/${target}.cpp -Iinclude -o build_${target}
+            ./build_${target} -runs=20000
+          done
 
-    - name: Build & Test (Windows - IOCP)
-      if: runner.os == 'Windows'
-      shell: cmd
-      run: |
-        build_and_test.bat
-
-    # 2. Linux (Ubuntu GCC C++23 - epoll & io_uring)
-    - name: Build & Test (Linux - epoll)
-      if: runner.os == 'Linux'
-      run: |
-        g++ -std=c++23 -O2 -pthread main.cpp -Iinclude -o server_epoll
-        ./server_epoll --test-mode
-        g++ -std=c++23 -O2 -pthread src/test_runner.cpp -Iinclude -o test_runner_epoll
-        ./test_runner_epoll
-
-    - name: Build & Test (Linux - io_uring)
-      if: runner.os == 'Linux'
-      run: |
-        g++ -std=c++23 -O2 -pthread -DHTTPLIB23_USE_IO_URING=1 main.cpp -Iinclude -o server_uring
-        ./server_uring --test-mode
-        g++ -std=c++23 -O2 -pthread -DHTTPLIB23_USE_IO_URING=1 src/test_runner.cpp -Iinclude -o test_runner_uring
-        ./test_runner_uring
-
-    # 3. macOS (AppleClang / kqueue C++23)
-    - name: Build & Test (macOS - kqueue)
-      if: runner.os == 'macOS'
-      run: |
-        clang++ -std=c++23 -O2 main.cpp -Iinclude -o server
-        ./server --test-mode
-        clang++ -std=c++23 -O2 src/test_runner.cpp -Iinclude -o test_runner
-        ./test_runner
+  macos-kqueue:
+    name: macOS AppleClang (kqueue C++23)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & Test (kqueue)
+        run: |
+          clang++ -std=c++23 -O2 main.cpp -Iinclude -o server
+          ./server --test-mode
+          clang++ -std=c++23 -O2 src/test_runner.cpp -Iinclude -o test_runner
+          ./test_runner

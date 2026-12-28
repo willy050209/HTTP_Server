@@ -1,3 +1,5 @@
+# Build output directory
+build/
 # MSVC build artifacts
 *.obj
 *.exe

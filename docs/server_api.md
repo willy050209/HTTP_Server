@@ -14,9 +14,19 @@ httplib23::Server server;
 // 1. 啟動伺服器並監聽指定 IP 與 Port (返回 bool 表示啟動是否成功)
 bool is_started = server.listen("127.0.0.1", 8080);
 
-// 2. 優雅關閉伺服器 (Graceful Shutdown，自動清理執行緒池與 Sessions)
-server.stop();
+// 2. 優雅關閉伺服器 (預設最多等待 5,000 ms 排空進行中請求)
+server.stop(std::chrono::milliseconds(5000));
 ```
+
+### 1.1 安全性上限、背壓與雙棧監聽
+- 支援 IPv4 (`"127.0.0.1"`)、IPv6 (`"::1"`) 與雙棧 (`"::"`，自動啟用 `IPV6_V6ONLY = 0`)。
+- 透過 `server.set_limits(ServerLimits)` / `server.set_max_connections(n)` / `server.get_limits()` 可調整或查詢 `max_header_size` (64 KB)、`max_body_size` (10 MB)、`max_header_count` (100)、`max_uri_length` (8192)、`rx_buffer_shrink_threshold` (64 KB) 與 `max_connections` (10,000，超限自動回傳 `503`)。
+- 內建 CL+TE Request Smuggling 防護與衝突/非法 `Content-Length` 拒絕 (`400`)。
+
+### 1.2 SSE、WebSocket (RFC 6455) 與內建中介層
+- `server.Sse("/events", [](const Request&, SseWriter& sse) { sse.send_event("hi", "msg", "1"); });`（於 `ThreadPool` 執行，非同步 Chunked 輸出不阻塞 IOCP）。
+- `server.Ws("/ws", WebSocketCallbacks{...});`（自動處理 `101` 交握、遮罩解碼、自動 `Pong` 回應與 `Close` 交握）。
+- 內建中介層工廠：`make_cors_middleware(CorsOptions)`、`make_rate_limiter_middleware(RateLimitOptions)`（Token Bucket `429` + `Retry-After`）、`make_static_files_middleware(StaticFilesOptions)`（防路徑穿越、MIME、`HEAD`、`Range` 206/416、`TransmitFile`）。
 
 ---
 
@@ -145,8 +155,12 @@ server.Post("/api/v1/users", "建立新用戶")
 | `body` | `std::string` | 請求主體 Payload |
 | `query_params` | `std::map<string, string>` | 已解析的 URL 查詢參數字典 |
 | `path_params` | `std::unordered_map<string, string>` | 已解析的動態路徑參數字典 |
+| `remote_ip` | `std::string` | 客戶端來源 IP（支援 IPv4 與 IPv6） |
+| `get_header_view(key)` | `optional<string_view>` | 零配置查詢指定 Header 視圖（C++20+ 啟用透明雜湊） |
 | `get_header(key)` | `optional<std::string>` | 安全獲取指定 Header 值 (忽略鍵名大小寫) |
+| `get_param_view(key)` | `optional<string_view>` | 零配置查詢指定 Query 參數視圖 |
 | `get_param(key)` | `optional<std::string>` | 安全獲取指定 Query 參數值 |
+| `get_path_param_view(key)` | `optional<string_view>` | 零配置查詢動態路徑參數視圖 |
 | `get_path_param(key)` | `optional<std::string>` | 安全獲取動態路徑參數值 (如 `{id}` 或 `:id`) |
 
 ### 4.2 `httplib23::Response`
@@ -156,10 +170,16 @@ server.Post("/api/v1/users", "建立新用戶")
 | `status` | HTTP 狀態碼 (整數，預設為 `200`) |
 | `headers` | 回應標頭字典 (`HeaderMap`) |
 | `body` | 回應主體內容 (`std::string`) |
+| `chunked` | 是否啟用 `Transfer-Encoding: chunked` 回應 (`bool`) |
+| `file` | 零拷貝檔案回應規格 (`FileResponseSpec`) |
 | `keep_alive` | 是否保持長連線 (預設為 `true`) |
 | `set_content(content, content_type)` | 設定回應 Body 與 Content-Type (內建 CRLF 注入防禦) |
+| `set_file(path, content_type, offset, length, total_size)` | 設定檔案區段零拷貝傳輸 (Windows `TransmitFile` / POSIX 讀取回退) |
+| `set_chunked(enable = true)` | 啟用或停用 Chunked 傳輸編碼標頭 |
 | `set_json(json_content)` | 便捷設定 JSON 回應 (自動填入 `application/json; charset=utf-8`) |
 | `set_header(key, value)` | 設定自訂 Response Header (內建 CRLF 注入防禦) |
+| `get_header_view(key)` | 零配置查詢已設定之回應標頭視圖 (忽略鍵名大小寫) |
+| `get_header(key)` | 安全獲取已設定之回應標頭值 (忽略鍵名大小寫) |
 | `set_redirect(location, status = 302)` | 設定 HTTP 重導向 Header 與狀態碼 |
 | `serialize_headers()` | 序列化 HTTP 狀態行與標頭 (含 Server、Content-Length 自動補齊) |
 
@@ -192,9 +212,9 @@ server.Use([](httplib23::Request& req, httplib23::Response& res) -> bool {
 
 ---
 
-## 6. 非同步日誌記錄器 (Asynchronous Producer-Consumer Logger)
+## 6. 非同步日誌記錄器 (Asynchronous Double-Buffered Logger)
 
-`httplib23` 內建輕量、高併發、零外部相依的 **Producer-Consumer** 架構非同步 Logger：
+`httplib23` 內建輕量、高併發、零外部相依的 **Double-Buffering 批次非同步 Logger**，並採用 `thread_local` 每秒時間戳快取消除重複的 `localtime_s`/`strftime` 開銷：
 
 ```cpp
 #include "httplib23.hpp"
@@ -213,7 +233,10 @@ int main() {
     httplib23::log_warn("高負載警報: 目前併發連線數 {}", 1000);
     httplib23::log_error("連線異常中斷");
 
-    // 4. 當設定為 LogLevel::OFF 時，具備零運算開銷
+    // 4. 顯式刷新緩衝區，確保批次日誌即時寫出
+    httplib23::Logger::instance().flush();
+
+    // 5. 當設定為 LogLevel::OFF 時，具備零運算開銷
     httplib23::Logger::instance().set_level(httplib23::LogLevel::OFF);
     httplib23::log_debug("這行會極早期返回，完全無字串格式化開銷");
 

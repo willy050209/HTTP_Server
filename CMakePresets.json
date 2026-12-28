@@ -1,0 +1,34 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "msvc-release",
+      "displayName": "MSVC Release (C++23)",
+      "binaryDir": "${sourceDir}/build/cmake-msvc",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "HTTPLIB23_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "msvc-debug",
+      "displayName": "MSVC Debug (C++23)",
+      "binaryDir": "${sourceDir}/build/cmake-msvc-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "HTTPLIB23_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "clang-asan",
+      "displayName": "Clang ASan + UBSan (C++23)",
+      "binaryDir": "${sourceDir}/build/cmake-clang-asan",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
+        "HTTPLIB23_BUILD_TESTS": "ON"
+      }
+    }
+  ]
+}

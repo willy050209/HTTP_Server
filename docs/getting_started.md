@@ -28,7 +28,16 @@ HTTP_Server/
 ├── example/
 │   └── multi_port_server.cpp # 多埠並行 HTTP 伺服器範例
 ├── src/
-│   └── test_runner.cpp      # 自動化綜合測試套件 (含 4 標準相容性與併發壓測)
+│   ├── detail/               # 15 個模組化標頭原始碼（Single Source of Truth）
+│   └── test_runner.cpp       # 自動化綜合測試套件 (含 4 標準相容性、P0-P2 與併發壓測)
+├── scripts/
+│   └── amalgamate.py         # 自動合併 src/detail/ → include/httplib23.hpp（支援 --check）
+├── fuzz/                     # 3 組 libFuzzer 目標 (HTTP Parser / Radix Router / URL+JSON)
+├── cmake/
+│   └── httplib23Config.cmake.in
+├── CMakeLists.txt            # 匯出 httplib23::httplib23 INTERFACE target (FetchContent/vcpkg)
+├── CMakePresets.json         # MSVC Release/Debug 與 Clang ASan/UBSan 預設組態
+├── build/                    # 所有編譯產物輸出目錄 (.gitignore 已忽略)
 ├── benchmark/               # 極限效能基準測試套件 (vs ASP.NET Core & FastAPI)
 │   ├── BENCHMARK_REPORT.md  # 基準測試完整分析報告
 │   ├── build_all.bat        # 一鍵構建所有受測伺服器
@@ -139,6 +148,48 @@ clang++ -std=c++23 -O2 main.cpp -Iinclude -o server
 
 ---
 
+### 🧩 4. CMake 整合 (`FetchContent` / `CMakePresets.json`)
+
+```bash
+# 使用預設組態建置並執行 CTest
+cmake --preset release
+cmake --build --preset release
+ctest --preset release --output-on-failure
+```
+
+或在外部專案的 `CMakeLists.txt` 中引入匯出的 `httplib23::httplib23` `INTERFACE` target：
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(
+    httplib23
+    GIT_REPOSITORY https://github.com/willy050209/HTTP_Server.git
+    GIT_TAG master
+)
+FetchContent_MakeAvailable(httplib23)
+target_link_libraries(your_app PRIVATE httplib23::httplib23)
+```
+
+---
+
+### 🛡️ 5. 單檔打包檢查、Sanitizers 與 libFuzzer
+
+```bash
+# 修改 src/detail/*.hpp 後重新打包並驗證同步狀態
+python scripts/amalgamate.py
+python scripts/amalgamate.py --check
+
+# Linux Clang ASan + UBSan / TSan
+clang++ -std=c++23 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -pthread src/test_runner.cpp -Iinclude -o build/test_asan
+clang++ -std=c++23 -O1 -g -fno-omit-frame-pointer -fsanitize=thread -pthread src/test_runner.cpp -Iinclude -o build/test_tsan
+
+# libFuzzer 目標 (fuzz_http_parser / fuzz_router / fuzz_url_decoder)
+clang++ -std=c++23 -O1 -g -fsanitize=fuzzer,address,undefined fuzz/fuzz_http_parser.cpp -Iinclude -o build/fuzz_http_parser
+./build/fuzz_http_parser -runs=20000
+```
+
+---
+
 ## 5. 執行自動化測試矩陣 (Automated Test Suite)
 
 ### Windows 一鍵多標準測試
@@ -158,11 +209,16 @@ g++ -std=c++23 -O2 -pthread -DHTTPLIB23_USE_IO_URING=1 src/test_runner.cpp -Iinc
 ./test_runner_uring
 ```
 
-測試涵蓋項目：
-1. **Utility Pure Functions**: URL Encode/Decode、字串修剪、JSON 跳脫。
-2. **Asynchronous Logger**: Producer-Consumer 隊列、層級門檻過濾、自訂 Sink 回調。
-3. **Router Matching**: 精確路由匹配、動態路徑佔位符 (`{id}`, `:id`)。
-4. **Client URL Parsing & Exceptions**: URL 前綴處理、Port 萃取、異常處理。
-5. **OpenAPI 3.0.3 Generator**: Spec 產生、`RequestBodyMeta` 格式驗證、括號配對健全檢查。
+測試涵蓋項目（共 12 個測試套件）：
+1. **Utility Pure Functions**: URL Encode/Decode、字串修剪、JSON 跳脫與語法驗證。
+2. **Asynchronous Logger**: 雙緩衝批次輸出、`thread_local` 時間戳快取、層級門檻過濾、`flush()` 與自訂 Sink 回調。
+3. **Router Matching**: 壓縮 Radix Tree 精確路由匹配、零配置視圖與動態路徑佔位符 (`{id}`, `:id`)。
+4. **Client URL Parsing & Exceptions**: URL 前綴處理、Port 萃取、IPv6 方括號位址與異常處理。
+5. **OpenAPI 3.0.3 Generator**: Spec 產生、`RequestBodyMeta` 格式驗證、JSON 語法驗證與 XSS 跳脫檢查。
 6. **High-Concurrency Integration**: 伺服器與客戶端整合、Handler 例外自動捕捉 (500)、300 次高併發壓力測試。
 7. **Doc Configuration**: Swagger UI、Scalar UI 獨立開啟與關閉驗證。
+8. **P0 Stability**: 2.5 MB 大負載完整傳輸、HTTP/1.1 Pipelining（連續 10 筆）與高頻連斷壓測。
+9. **Security & Production Resilience**: CL+TE Request Smuggling (`400`)、重複/非法 `Content-Length` (`400`)、`414`/`431`/`413` 邊界限制、`max_connections` `503` 背壓與優雅排空 `stop(timeout)`。
+10. **HTTP/1.1 Semantics & `TransmitFile`**: 增量 Chunked 解碼、`Expect: 100-continue`、`HEAD` 自動略過 Body、`Range` 206/416 與檔案零拷貝傳輸。
+11. **Client Pool, Timeouts, Retry & IPv6 Dual-Stack**: Keep-Alive 連線池重用、Chunked 回應解碼、冪等重試策略與 `::1` 雙棧連線測試。
+12. **SSE, WebSocket (RFC 6455) & Middlewares**: SHA-1 交握向量、SSE 串流、WebSocket Text/Binary/Ping-Pong/Close、CORS、Token Bucket Rate Limiter (`429`) 與 Static Files（防路徑穿越 `403`）。

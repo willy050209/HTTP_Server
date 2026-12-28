@@ -15,10 +15,10 @@ flowchart TD
     end
 
     subgraph OS Kernel Multiplexer Engines
-        IOCP["Windows IOCP (WSARecv / WSASend + WSABUF[2])"]
-        EPOLL["Linux epoll (Level-Triggered EPOLLIN)"]
+        IOCP["Windows IOCP (AcceptEx Pool / Skip-On-Success / TransmitFile)"]
+        EPOLL["Linux epoll (Level-Triggered EPOLLIN + writev Loop)"]
         IO_URING["Linux io_uring (Zero-Dependency Direct Syscall)"]
-        KQUEUE["macOS kqueue (EVFILT_READ + writev)"]
+        KQUEUE["macOS kqueue (EVFILT_READ + writev Loop)"]
     end
 
     subgraph Compatibility Layer - httplib23::compat
@@ -29,16 +29,16 @@ flowchart TD
 
     subgraph httplib23 Engine
         NetworkCtx["NetworkContext RAII (WSAStartup / SIGPIPE Ignore)"]
-        Listener["TCP Non-blocking Listener"]
-        SessionMgr["ConnectionSession (rx_buffer, last_active atomic, Keep-Alive, Slowloris Watchdog)"]
+        Listener["Dual-Stack TCP Listener (IPv4 / IPv6 getaddrinfo)"]
+        SessionMgr["ConnectionSession & SessionPool (rx_buffer shrink, Watchdog, Drain)"]
         ThreadPoolEngine["ThreadPool Engine (Bounded Queue 10,000 tasks)"]
-        RadixRouter["Radix / Path Router Engine (Path Param {id} / :id)"]
-        DocGenerator["OpenAPI 3.0.3 Spec + Swagger UI + Scalar UI"]
+        RadixRouter["Zero-Alloc Compressed Radix Tree Router ({id} / :id)"]
+        DocGenerator["OpenAPI 3.0.3 Spec + Swagger UI + Scalar UI (XSS Escaped)"]
     end
 
     subgraph Logging Subsystem
-        LogProducers["Worker Threads (Producer)"]
-        LogQueue["Thread-Safe Queue (std::mutex + condition_variable)"]
+        LogProducers["Worker Threads (Producer, Per-Sec TS Cache)"]
+        LogQueue["Double-Buffered Buffers (swap batch fwrite)"]
         LogConsumer["Background Consumer Thread"]
         LogSinks["Default Console / Custom User Sink Callback"]
     end
@@ -71,20 +71,23 @@ flowchart TD
 
 ### 2.2 平台多路復用引擎實作 (Platform Engines)
 - **🪟 Windows (IOCP)**:
-  - 呼叫 `CreateIoCompletionPort` 建立 completion port，並綁定背景工作執行緒池。
-  - 搭配 `OVERLAPPED` 與 `WSARecv` / `WSASend` 進行完全非同步 I/O。
-  - 採用雙緩衝陣列 `WSABUF[2]` 實作集中散佈 (Scatter-Gather) 零拷貝傳輸。
+  - 呼叫 `CreateIoCompletionPort` 建立 completion port，並搭配 32 槽位非同步 `AcceptEx` 連線池與 `SO_UPDATE_ACCEPT_CONTEXT` 消除阻塞式 accept 執行緒。
+  - 透過 `OverlappedHeader`（避免 `CONTAINING_RECORD` UBSan UB）、`IoContext::owner` 擁有權參考、`CancelIoEx` 與 `m_pending_io` 排空機制保障高併發生命週期安全。
+  - 啟用 `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` 搭配迭代式 `WSARecv` / 序列化 `write_queue`（支援部分寫入續傳），並支援 `WSABUF[2]` Scatter-Gather 與 `LPFN_TRANSMITFILE` 零拷貝靜態檔案傳輸。
+  - 導入 `SessionPool`（上限 1,024）降低高併發短連線下的配置與鎖競爭。
 - **🐧 Linux (epoll - 預設引擎)**:
-  - 封裝 `EpollMultiplexer`，呼叫 `epoll_create1(0)`。
-  - 使用 **Level-Triggered `EPOLLIN`** 模式，確保 100% 可靠讀取通知，防止因非同步事件順序導致的漏讀。
+  - 封裝 `EpollMultiplexer`，呼叫 `epoll_create1(0)`，使用 **Level-Triggered `EPOLLIN`** 模式確保可靠讀取通知。
 - **🐧 Linux (io_uring - 現代高效能引擎)**:
   - 封裝 `IoUringMultiplexer`，完全零外部庫（無需安裝 `liburing`）。
   - 直接透過 Linux 原生系統呼叫 `__NR_io_uring_setup` 與 `__NR_io_uring_enter`，以 `mmap` 映射 Submission Queue (SQ) 與 Completion Queue (CQ) 環形緩衝區。
   - 透過編譯旗標 `-DHTTPLIB23_USE_IO_URING=1` 啟用；若核心不支援或建立失敗，自動無縫回退（fallback）至 `EpollMultiplexer`。
 - **🍎 macOS (kqueue)**:
-  - 封裝 `KqueueMultiplexer`，呼叫 `kqueue()`。
-  - 註冊 `EVFILT_READ` Filter (`EV_ADD | EV_ENABLE`) 並搭配 `kevent()` 事件輪詢。
-  - POSIX 下回應採用 `writev` 傳遞 `struct iovec[2]` 零拷貝標頭與 Payload。
+  - 封裝 `KqueueMultiplexer`，呼叫 `kqueue()`，註冊 `EVFILT_READ` Filter 並搭配 `kevent()` 事件輪詢。
+- **POSIX 共通強化（Linux & macOS）**:
+  - `Server::listen` 透過 `getaddrinfo` 支援 IPv4、IPv6 與雙棧（`"::"` 搭配 `IPV6_V6ONLY = 0`），並於 `accept` 填入 `Request::remote_ip`。
+  - `write_iov_all` / `wait_socket_writable` 針對 `writev` 部分寫入與 `EAGAIN`/`EWOULDBLOCK` 執行續傳與重試，並由 `session->write_mutex` 保護並行 SSE / WebSocket 寫入。
+  - `Server::stop()` 採原子化 `m_listen_socket`、先移除監聽 fd 並回收 `m_poll_thread` 後再關閉 Socket，最後依序釋放 `m_pool` 與 `m_multiplexer`，通過 Linux Clang TSan 零資料競爭驗證。
+  - 與 IOCP 共用同一套 `process_read_bytes` / `process_ws_bytes` / `send_raw_bytes` 解析與 framing 核心，消除雙軌實作差異。
 
 ---
 
@@ -118,8 +121,16 @@ using source_location = compat::source_location;
   - 解析 HTTP 請求行、標頭與 `Content-Length`，直到補滿完整 Request 後自 `rx_buffer` 提離並丟入 `ThreadPool` 處理。
 - **HTTP Pipelining 迴圈**:
   - 採用 `while` 迴圈檢查 `rx_buffer`，若單一 TCP 封包包含多筆連續請求（Pipelined Requests），可在一批次中連續解析並派發，解決傳統 HTTP 連線滯留問題。
-- **RFC 7230 Chunked Transfer Encoding 支援**:
-  - 完整支援 Client 與 Server 端分塊傳輸編碼（Chunked Body）解析。
+- **HTTP/1.1 完整語意支援**:
+  - **RFC 7230 Chunked Transfer Encoding**：Client 與 Server 端皆採增量式 `ChunkedDecoder` / `encode_chunk` 處理。
+  - **`Expect: 100-continue`**：驗證標頭合法後立即回送 `100 Continue`。
+  - **`HEAD` 自動略過 Body**：可透明共用 `GET` 路由處理器並於傳輸層自動省略 Body。
+  - **`Range` 斷點續傳與零拷貝**：支援 `206 Partial Content` / `416 Range Not Satisfiable`，Windows 端透過 `LPFN_TRANSMITFILE` 零拷貝傳送檔案區段。
+- **協定層安全防禦與生產韌性**:
+  - **Request Smuggling 防護**：同時出現 `Content-Length` 與 `Transfer-Encoding`，或衝突／非法 `Content-Length` 時立即拒絕並回傳 `400`。
+  - **邊界限制 (`ServerLimits`)**：URI 長度超限 (`414`)、標頭數量超限 (`431`)、標頭／主體大小超限 (`413`)。
+  - **高水位緩衝區縮容**：大請求完成後若 `rx_buffer` 為空且容量超過 `rx_buffer_shrink_threshold`，自動釋放回 4 KB。
+  - **背壓與優雅排空 (Graceful Drain)**：超出 `max_connections` 立即回傳 `503 Service Unavailable`；`stop(drain_timeout)` 先停止接收新連線並等待進行中請求完成後再回收資源。
 - **Slowloris 慢速攻擊防禦 (Watchdog)**:
   - 每個 Session 維護以 `std::atomic<int64_t>` 記錄的 `last_active_ms` 毫秒時間戳。
   - 背景 Watchdog 執行緒每隔 2 秒巡檢所有連線，一旦連線閒置超過 15 秒 (`CONNECTION_TIMEOUT`) 即強制中斷連線。
@@ -140,15 +151,26 @@ using source_location = compat::source_location;
 
 ### 關鍵效能優勢
 1. **零 GC 停頓 (Zero GC Pauses)**：全生命週期採用 RAII 棧分配與固定 8KB 連線緩衝區，p99 尾端延遲穩定在 1ms 以內。
-2. **Scatter-Gather I/O**：Windows 使用 `WSABUF[2]`，POSIX 使用 `writev`，Header 與 Body 免拼接一次送出。
+2. **Scatter-Gather I/O**：Windows 使用 `WSABUF[2]` / `TransmitFile`，POSIX 使用續傳式 `writev`，Header 與 Body 免拼接一次送出。
 3. **Keep-Alive 高速路徑**：連線重用無須重複建立 TCP 三方交握與銷毀 Session。
+
+### v2 擴展基準測試 (`benchmark/runner/bench_extended.cpp`, Windows MSVC IOCP)
+
+| 測試維度 | 吞吐量 | p50 延遲 | p99 延遲 |
+| :--- | :---: | :---: | :---: |
+| **1,000 併發 Keep-Alive** | **70,104 RPS** | 0.106 ms | 0.180 ms |
+| **64 KB Payload 傳輸** | **495.7 MB/s** | — | — |
+| **1 MB Payload 傳輸** | **358.4 MB/s** | — | — |
+| **HTTP/1.1 Pipelining (x16)** | **80,281 RPS** | — | — |
 
 ---
 
 ## 6. 非同步日誌引擎 (Asynchronous Logging Subsystem)
 
-- **Producer-Consumer 雙核模型**:
-  - Worker 執行緒（Producer）僅需將格式化訊息推入安全佇列後立即返回，由專屬背景執行緒（Consumer）進行批次 I/O 寫入。
+- **雙緩衝批次非同步模型 (Double Buffering)**:
+  - Producer 執行緒寫入前端緩衝區後立即返回，Consumer 背景執行緒透過 `swap` 一次性交換整批緩衝區並批次 `fwrite` 輸出，大幅降低鎖競爭與 `fflush` 次數。
+  - **每秒時間戳快取**：採用 `thread_local` 快取同秒內的日期時間格式化字串，避免每筆日誌重複呼叫 `localtime_s` / `strftime`。
+  - **顯式刷新**：提供 `Logger::instance().flush()` 確保關鍵日誌即時落盤。
   - **極早期門檻過濾**: 提供 `DEBUG`, `INFO`, `WARN`, `ERROR`, `OFF`。當層級低於門檻或設為 `OFF` 時極早期 `return`，完全無字串格式化開銷。
 - **無巨集 `source_location`**:
   - 透過 `log_location_fmt` 結構在呼叫端編譯期自動捕獲檔名與行號。
@@ -157,10 +179,15 @@ using source_location = compat::source_location;
 
 ---
 
-## 7. CI/CD 與跨平台品質驗證
+## 7. CI/CD、Fuzzing 與跨平台品質驗證
 
-透過 GitHub Actions [`.github/workflows/ci.yml`](file:///D:/program/C++/HTTP_Server/.github/workflows/ci.yml) 自動化構建矩陣：
-- **Windows**: MSVC 跨標準測試矩陣 (C++23, C++20, C++17, C++14/11，最高警告 `/W4 /WX`)。
-- **Linux**: GCC 13+ / Clang 16+（同時驗證 **epoll** 與 **io_uring** 雙引擎）。
-- **macOS**: AppleClang 15+（**kqueue** 引擎）。
-- 測試覆蓋全套單元測試、非同步 Logger 測試、API 文件測試與高併發壓力測試。
+透過 GitHub Actions [`.github/workflows/ci.yml`](file:///D:/P/CPP/HTTP_Server/.github/workflows/ci.yml) 自動化構建矩陣：
+- **Amalgamation Sync**: `python scripts/amalgamate.py --check` 確保 `src/detail/*.hpp` 與 `include/httplib23.hpp` 嚴格一致。
+- **Windows**: MSVC 四標準矩陣 (C++23/20/17/14，`/W4 /WX`) + CMake/Ninja CTest。
+- **Linux**: GCC/Clang 四標準矩陣（`epoll` & `io_uring`）+ Clang `ASan + UBSan + TSan` + 3 組 libFuzzer 目標。
+- **macOS**: AppleClang（`kqueue` 引擎）。
+
+### v2 核心架構升級重點
+- **Windows IOCP 生命週期與效能**：`OverlappedHeader`（避免 `CONTAINING_RECORD` UBSan UB）、`IoContext::owner` 參考計數防護、`CancelIoEx`、序列化 `write_queue`（支援部分寫入續傳）、32 槽位 `AcceptEx` 池、`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` 迭代式完成迴圈、`LPFN_TRANSMITFILE` 零拷貝傳輸、`SessionPool` 物件回收池。
+- **路由與日誌熱路徑**：路徑壓縮 Radix Tree（`match_views` 零堆積配置）、`is_transparent` `HeaderMap`、雙緩衝批次非同步 `Logger` 與 `thread_local` 每秒時間戳快取。
+- **Linux 追蹤 Issues**：`#3` (`writev`/`EPOLLOUT`)、`#7` (Multi-Reactor)、`#6` (`io_uring` Proactor)、`#4` (`sendfile` & Linux 基準壓測)。

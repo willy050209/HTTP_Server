@@ -143,7 +143,8 @@ struct ResponseMeta {
 
 1. **動態路徑自動標準化**：
    - 伺服器內部路由無論使用 `:id` 格式或 `{id}` 格式，OpenAPI 產生器皆會自動標準化轉換為 OpenAPI 規範的 `{id}` 格式（例如 `/users/:id` 自動轉換為 `/users/{id}`）。
-2. **合法 JSON 格式保證**：
-   - 內建字串跳脫處理（`escape_json`）與嚴格的括號配對輸出，確保產出的規格 JSON 符合 RFC 8259 與 OpenAPI 3.0.3 標準。
+2. **合法 JSON 格式保證與 XSS 安全防護**：
+   - 內建字串跳脫處理（`escape_json`）與 RFC 8259 語法驗證（`validate_json_syntax`）；傳入之 `schema_json` 或 `example_json` 若語法不合法將自動安全回退，確保 `/openapi.json` 永遠為有效 JSON。
+   - `SwaggerDocGenerator` 與 `ScalarDocGenerator` 對 `title` 與 `openapi_url` 強制套用 `escape_html` 與 `escape_js_string` 跳脫，防禦 XSS 注入。
 3. **零外部依賴 Rendering**：
    - Swagger UI 與 Scalar UI 的 HTML 頁面均由 C++ 內部字串模板即時生成，免安裝 Node.js、npm 或靜態前端建置工具。
