@@ -16,9 +16,9 @@ flowchart TD
 
     subgraph OS Kernel Multiplexer Engines
         IOCP["Windows IOCP (AcceptEx Pool / Skip-On-Success / TransmitFile)"]
-        EPOLL["Linux epoll (Level-Triggered EPOLLIN + writev Loop)"]
-        IO_URING["Linux io_uring (Zero-Dependency Direct Syscall)"]
-        KQUEUE["macOS kqueue (EVFILT_READ + writev Loop)"]
+        EPOLL["Linux epoll (Per-Core SO_REUSEPORT / EPOLLOUT / eventfd / sendfile)"]
+        IO_URING["Linux io_uring Proactor (Multishot Accept / PBufRing / GETEVENTS)"]
+        KQUEUE["macOS kqueue (Per-Core / EVFILT_WRITE / EVFILT_USER / sendfile)"]
     end
 
     subgraph Compatibility Layer - httplib23::compat
@@ -76,18 +76,20 @@ flowchart TD
   - 啟用 `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` 搭配迭代式 `WSARecv` / 序列化 `write_queue`（支援部分寫入續傳），並支援 `WSABUF[2]` Scatter-Gather 與 `LPFN_TRANSMITFILE` 零拷貝靜態檔案傳輸。
   - 導入 `SessionPool`（上限 1,024）降低高併發短連線下的配置與鎖競爭。
 - **🐧 Linux (epoll - 預設引擎)**:
-  - 封裝 `EpollMultiplexer`，呼叫 `epoll_create1(0)`，使用 **Level-Triggered `EPOLLIN`** 模式確保可靠讀取通知。
-- **🐧 Linux (io_uring - 現代高效能引擎)**:
-  - 封裝 `IoUringMultiplexer`，完全零外部庫（無需安裝 `liburing`）。
-  - 直接透過 Linux 原生系統呼叫 `__NR_io_uring_setup` 與 `__NR_io_uring_enter`，以 `mmap` 映射 Submission Queue (SQ) 與 Completion Queue (CQ) 環形緩衝區。
-  - 透過編譯旗標 `-DHTTPLIB23_USE_IO_URING=1` 啟用；若核心不支援或建立失敗，自動無縫回退（fallback）至 `EpollMultiplexer`。
+  - 封裝 `EpollMultiplexer`，採用水平觸發 `EPOLLIN`、按需註冊之 **`EPOLLOUT` 非同步寫入佇列**與 **`eventfd` 跨執行緒喚醒**。
+- **🐧 Linux (io_uring - 原生零相依 Proactor 引擎)**:
+  - 封裝 `IoUringProactor`（`src/detail/io_uring_proactor.hpp`），完全無須 `liburing`，直接透過原生系統呼叫 `__NR_io_uring_setup`、`__NR_io_uring_enter` 與 `__NR_io_uring_register`。
+  - 支援 **`IORING_ACCEPT_MULTISHOT`**（舊核心自動退回單次 accept）、**Tier 1 `IORING_REGISTER_PBUF_RING` Provided Buffer Ring**（自動退回 `IORING_OP_PROVIDE_BUFFERS` 與每連線緩衝區）、非同步 `IORING_OP_SEND` / `IORING_OP_WRITEV`、`sendfile()` `POLLOUT` 續傳、`eventfd` 喚醒與 **`IORING_ENTER_GETEVENTS` 核心阻塞等待**（零 sleep 輪詢）。
+  - 以 `conn_id` 標記 `user_data` 防止 UAF 與 FD 重用競爭；若核心不支援或受限，自動無縫回退至 `EpollMultiplexer`。
 - **🍎 macOS (kqueue)**:
-  - 封裝 `KqueueMultiplexer`，呼叫 `kqueue()`，註冊 `EVFILT_READ` Filter 並搭配 `kevent()` 事件輪詢。
-- **POSIX 共通強化（Linux & macOS）**:
-  - `Server::listen` 透過 `getaddrinfo` 支援 IPv4、IPv6 與雙棧（`"::"` 搭配 `IPV6_V6ONLY = 0`），並於 `accept` 填入 `Request::remote_ip`。
-  - `write_iov_all` / `wait_socket_writable` 針對 `writev` 部分寫入與 `EAGAIN`/`EWOULDBLOCK` 執行續傳與重試，並由 `session->write_mutex` 保護並行 SSE / WebSocket 寫入。
-  - `Server::stop()` 採原子化 `m_listen_socket`、先移除監聽 fd 並回收 `m_poll_thread` 後再關閉 Socket，最後依序釋放 `m_pool` 與 `m_multiplexer`，通過 Linux Clang TSan 零資料競爭驗證。
-  - 與 IOCP 共用同一套 `process_read_bytes` / `process_ws_bytes` / `send_raw_bytes` 解析與 framing 核心，消除雙軌實作差異。
+  - 封裝 `KqueueMultiplexer`，支援 `EVFILT_READ`、按需 `EVFILT_WRITE` 與 `EVFILT_USER` 跨執行緒喚醒，以及原生 `sendfile()` 零拷貝靜態檔。
+- **POSIX Shared-Nothing 多 Reactor 與共通強化（Linux & macOS）**:
+  - 透過 `Server::set_reactor_threads(n)` 啟動 N 個無共享 `PosixReactor` 執行緒；當 `port > 0` 且支援 `SO_REUSEPORT` 時各自綁定獨立監聽 Socket（`port == 0` 或不支援時自動退回單一 Acceptor round-robin 派發）。
+  - 每個 Reactor 獨佔管理自身的 `sessions` 雜湊表、跨執行緒寫入佇列（供 SSE / WebSocket 工作執行緒安全派發）與每核閒置逾時 Watchdog，徹底消除全域 `m_session_mutex` 爭搶。
+  - 非阻塞 `WriteChunk` 佇列透過 `writev()` 部分寫入續傳與 `sendfile()` 零拷貝傳輸，並保護 `close_after` 回應完整送出後才執行 `shutdown` / `close`。
+- **可選式 TLS 與壓縮擴充（預設關閉、維持零外部相依）**:
+  - **`-DHTTPLIB23_ENABLE_TLS=1`**：`src/detail/tls.hpp` 實作雙後端（Windows 原生 Schannel / POSIX OpenSSL），記憶體 BIO / 緩衝區模式統一相容 IOCP、epoll、kqueue 與 io_uring Proactor，涵蓋 HTTPS Keep-Alive、SSE 與 `wss://`。
+  - **`-DHTTPLIB23_ENABLE_ZLIB=1` / `-DHTTPLIB23_ENABLE_ZSTD=1`**：`src/detail/compression.hpp` 實作 RFC 7231 `Accept-Encoding` q-value 協商回應壓縮（`Server::UseAfter` / `enable_compression`）。
 
 ---
 

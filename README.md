@@ -43,7 +43,7 @@
 - 🌐 **全功能 HTTP Server & Client**:
   - **Server**: 支援動態路徑參數 (`/users/{id}`)、Query String 解析、Middleware 擴充與全域例外防護 (自動 500 回應)。
   - **Client**: 支援智慧 URL 解析、`inet_pton` 直接快取解析、25 次漸進式退避重試 (Backoff Retry) 與 `expected<Response, std::string>` 型別安全錯誤處理。
-- 🧱 **模組化開發＋單檔打包 (`src/detail/*.hpp` + `scripts/amalgamate.py`)**: 原始碼拆分為 15 個獨立模組，一鍵打包發行單一標頭 `include/httplib23.hpp`（CI 透過 `--check` 驗證一致性）。
+- 🧱 **模組化開發＋單檔打包 (`src/detail/*.hpp` + `scripts/amalgamate.py`)**: 原始碼拆分為 18 個獨立模組（含 `io_uring_proactor.hpp`、`compression.hpp`、`tls.hpp`），一鍵打包發行單一標頭 `include/httplib23.hpp`（CI 透過 `--check` 驗證一致性）。
 - 🛡️ **P0 穩定性與記憶體安全**: Windows IOCP 透過 `OverlappedHeader`（UBSan 零違規）、`IoContext::owner` 生命週期防護、`CancelIoEx` 與每連線序列化 `write_queue`（支援部分寫入續傳），徹底消除 UAF 與管線覆寫。
 - ⚡ **P1 系統級效能優化**:
   - **零配置壓縮 Radix Tree 路由**（`match_views` + 靜態優先回溯）與 C++20 `is_transparent` `HeaderMap`。
@@ -62,22 +62,23 @@
   - 內建生產中介層工廠：`make_cors_middleware`、`make_rate_limiter_middleware`（Token Bucket `429`）、`make_static_files_middleware`（防路徑穿越）。
 - 📦 **P3 工程生態系**: `CMakeLists.txt`（匯出 `httplib23::httplib23` `INTERFACE` target，支援 FetchContent / vcpkg）、`CMakePresets.json`、3 組 **libFuzzer** 模糊測試目標（`fuzz/`）、CI Sanitizer/4 標準矩陣與擴展基準壓測 `benchmark/runner/bench_extended.cpp`。
 
-### v2 擴展 Windows 基準測試實測（`bench_extended.cpp`）
+### v2.1 跨平台擴展基準測試實測（`bench_extended.cpp`）
 
-| 測試項目 | 實測結果 |
-| :--- | :---: |
-| **1,000 併發 Keep-Alive 長連線** | **70,104 RPS**（`1000/1000` 建立，`p50=0.106ms`，`p99=0.180ms`） |
-| **64 KB 大負載吞吐** | **495.7 MB/s**（`7,931 RPS`） |
-| **1 MB 大負載吞吐** | **358.4 MB/s**（`358 RPS`） |
-| **HTTP/1.1 Pipelining（depth 16 × 4 執行緒）** | **80,281 RPS** |
+| 平台 / 引擎 | 併發 Keep-Alive | p50 / p99 延遲 | 1 MB `sendfile` / 負載 | Pipelining (16×4) |
+| :--- | :---: | :---: | :---: | :---: |
+| **Windows IOCP** (1,000 conns) | **70,104 RPS** | 0.106 / 0.180 ms | 495.7 MB/s (64 KB) | 80,281 RPS |
+| **WSL2 x86_64 `epoll SO_REUSEPORT` (4 reactors)** | **168,723 RPS** | **0.037 / 0.166 ms** | **6,937.7 MB/s** (tmpfs) | **385,236 RPS** |
+| **WSL2 x86_64 `io_uring` Proactor (1 reactor)** | 75,432 RPS | 0.099 / 0.239 ms | 5,674.9 MB/s (mem) | 98,109 RPS |
+| **Pi 5 ARM64 `epoll SO_REUSEPORT` (4 reactors)** | **181,726 RPS** | **0.023 / 0.218 ms** | **4,429.9 MB/s** | **294,547 RPS** |
+| **Pi 5 ARM64 `io_uring` Proactor (1 reactor)** | 108,386 RPS | 0.070 / **0.089 ms** | 1,876.9 MB/s (mem) | 166,958 RPS |
 
-### 追蹤中之 Linux 專屬與選配功能 Issues
-- `#3` `[Linux][P0]` POSIX `writev` 部分寫入續傳與 `EPOLLOUT` 寫入佇列
-- `#7` `[Linux][P1]` POSIX Shared-Nothing Per-Core Multi-Reactor（`SO_REUSEPORT`）
-- `#6` `[Linux][P1]` `io_uring` 真 Proactor 升級
-- `#4` `[Linux][P2/P3]` Linux `sendfile`、ASan/UBSan/TSan 驗證與 `epoll` vs `io_uring` 壓測
-- `#2` `[Feature][P2]` 選配 TLS 傳輸層（`-DHTTPLIB23_ENABLE_TLS`）
-- `#5` `[Feature][P2]` 選配 gzip/zstd 壓縮中介層
+### 已完成之 v2.1 Linux 引擎與選配功能（Issues #2–#7）
+- ✅ `#3` POSIX 非阻塞 `writev` 部分寫入續傳與 `EPOLLOUT` / `EVFILT_WRITE` 寫入佇列（含 `close_after` 防截斷）
+- ✅ `#7` POSIX Shared-Nothing Per-Core Multi-Reactor（`SO_REUSEPORT` + `port == 0` round-robin 回退）
+- ✅ `#6` Linux `io_uring` 真 Proactor 升級（multishot accept、`IORING_REGISTER_PBUF_RING`、`IORING_ENTER_GETEVENTS`）
+- ✅ `#4` POSIX 零拷貝 `sendfile()`、Linux ASan/UBSan/TSan 驗證與 WSL2 / Raspberry Pi 5 基準測試報告
+- ✅ `#5` 選配 gzip/zstd 壓縮中介層（`-DHTTPLIB23_ENABLE_ZLIB` / `-DHTTPLIB23_ENABLE_ZSTD`）
+- ✅ `#2` 選配雙後端 TLS 傳輸層（`-DHTTPLIB23_ENABLE_TLS`，Windows Schannel / POSIX OpenSSL，HTTPS/SSE/`wss://`）
 
 ---
 
