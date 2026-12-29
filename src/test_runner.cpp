@@ -1523,6 +1523,75 @@ void test_large_payload_sendfile_and_pipelining() {
     std::println("  -> Large Payload, sendfile & Pipelining tests passed!");
 }
 
+/// <summary>
+/// Issue #7 test: Shared-nothing per-core Multi-Reactor with SO_REUSEPORT,
+/// concurrent Keep-Alive, SSE streaming, and graceful shutdown.
+/// 無共享每核心 Multi-Reactor（SO_REUSEPORT）併發長連線、SSE 串流與優雅關閉測試。
+/// </summary>
+void test_multi_reactor() {
+    std::println("[TEST] Running Multi-Reactor (SO_REUSEPORT) Tests...");
+
+    httplib23::Server server;
+    server.enable_docs(false);
+    server.set_reactor_threads(4u);
+
+    server.Get("/ping").handle([](const httplib23::Request&, httplib23::Response& res) {
+        res.set_content("pong", "text/plain");
+    });
+    server.Sse("/events", [](const httplib23::Request&, httplib23::SseWriter& sse) {
+        sse.send_event("mr-1", "msg", "1");
+        sse.send_event("mr-2", "msg", "2");
+    });
+    server.Get("/slow").handle([](const httplib23::Request&, httplib23::Response& res) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        res.set_content("mr-drained", "text/plain");
+    });
+
+    const std::uint16_t port = 18092;
+    assert(server.listen("127.0.0.1", port) == true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    // Concurrent Keep-Alive requests across 4 reactors
+    std::atomic<std::int32_t> ok_count{0};
+    std::vector<std::thread> workers;
+    for (std::int32_t t = 0; t < 16; ++t) {
+        workers.emplace_back([port, &ok_count]() {
+            httplib23::Client client("127.0.0.1", port);
+            for (std::int32_t i = 0; i < 15; ++i) {
+                const auto res = client.Get("/ping");
+                if (res.has_value() && res->status == 200 && res->body == "pong") {
+                    ok_count.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& th : workers) th.join();
+    assert(ok_count.load(std::memory_order_relaxed) == 240);
+
+    // Cross-thread SSE event delivery onto pinned reactor
+    {
+        httplib23::Client client("127.0.0.1", port);
+        const auto sse_res = client.Get("/events");
+        assert(sse_res.has_value() && sse_res->status == 200);
+        assert(sse_res->body.find("data: mr-1\n\n") != std::string::npos);
+        assert(sse_res->body.find("data: mr-2\n\n") != std::string::npos);
+    }
+
+    // Graceful drain with in-flight request across multi-reactor
+    std::string slow_resp;
+    std::thread slow_th([port, &slow_resp]() {
+        slow_resp = raw_http_exchange(port,
+            "GET /slow HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    server.stop(std::chrono::milliseconds(2000));
+    slow_th.join();
+    assert(slow_resp.find("200 OK") != std::string::npos);
+    assert(slow_resp.find("mr-drained") != std::string::npos);
+
+    std::println("  -> Multi-Reactor (SO_REUSEPORT) tests passed!");
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::cout << std::unitbuf;
@@ -1544,6 +1613,7 @@ int main() {
     test_client_pool_and_ipv6();
     test_streaming_and_middlewares();
     test_large_payload_sendfile_and_pipelining();
+    test_multi_reactor();
 
     std::println("\n[ALL TESTS PASSED SUCCESSFULLY!]\n");
 

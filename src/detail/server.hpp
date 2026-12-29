@@ -31,6 +31,7 @@ private:
     std::atomic<bool> m_accepting{false};
     std::atomic<std::size_t> m_active_connections{0};
     std::atomic<std::size_t> m_in_flight_requests{0};
+    std::size_t m_reactor_threads{0};
     ServerLimits m_limits{};
     Router m_router;
     std::vector<MiddlewareFunc> m_middlewares;
@@ -57,8 +58,43 @@ private:
     LPFN_TRANSMITFILE m_fn_transmit_file{nullptr};
     std::vector<std::unique_ptr<AcceptContext>> m_accept_pool{};
 #else
-    std::unique_ptr<detail::IOMultiplexer> m_multiplexer;
-    std::thread m_poll_thread;
+    /// <summary>
+    /// Shared-nothing per-core POSIX reactor owning its multiplexer, sessions, and cross-thread queues.
+    /// 無共享每核心 POSIX Reactor，獨佔管理自身之多路復用器、連線表與跨執行緒派發佇列。
+    /// </summary>
+    struct PosixReactor {
+        struct PendingAccept {
+            socket_t sock{invalid_socket};
+            std::string remote_ip{};
+        };
+        struct CrossWrite {
+            std::weak_ptr<ConnectionSession> session{};
+            WriteChunk chunk{};
+        };
+
+        std::size_t id{0};
+        socket_t listen_fd{invalid_socket};
+        bool listen_registered{false};
+        std::unique_ptr<detail::IOMultiplexer> multiplexer{};
+        std::unordered_map<socket_t, std::shared_ptr<ConnectionSession>> sessions{};
+        std::mutex inbox_mutex{};
+        std::vector<PendingAccept> pending_accepts{};
+        std::mutex cross_write_mutex{};
+        std::vector<CrossWrite> cross_writes{};
+        std::atomic<std::size_t> pending_writes{0};
+        std::atomic<std::size_t> pending_cross_writes{0};
+        std::int64_t last_watchdog_ms{0};
+        std::thread thread{};
+    };
+
+    std::vector<std::unique_ptr<PosixReactor>> m_reactors{};
+    std::atomic<std::size_t> m_rr_next{0};
+    bool m_using_reuseport{false};
+
+    static auto current_posix_reactor() noexcept -> PosixReactor*& {
+        thread_local PosixReactor* ptr{nullptr};
+        return ptr;
+    }
 #endif
 
 public:
@@ -104,6 +140,19 @@ public:
 
     COMPAT_NODISCARD auto get_limits() const noexcept -> const ServerLimits& {
         return m_limits;
+    }
+
+    /// <summary>
+    /// Sets the number of per-core POSIX reactor threads (0 = auto-detect hardware concurrency).
+    /// 設定 POSIX 每核心 Reactor 執行緒數量（0 代表自動偵測硬體核心數）。
+    /// </summary>
+    auto set_reactor_threads(const std::size_t count) noexcept -> Server& {
+        m_reactor_threads = count;
+        return *this;
+    }
+
+    COMPAT_NODISCARD auto get_reactor_threads() const noexcept -> std::size_t {
+        return m_reactor_threads;
     }
 
     FluentRoute Get(std::string path, std::string summary = "") {
@@ -357,47 +406,93 @@ public:
             ::freeaddrinfo(res);
         }
 
-        const socket_t listen_fd = ::socket(bind_family, SOCK_STREAM, IPPROTO_TCP);
-        if (listen_fd == invalid_socket) return false;
+        const std::size_t num_reactors = (m_reactor_threads == 0)
+            ? std::max<std::size_t>(1, std::min<std::size_t>(64, static_cast<std::size_t>(std::thread::hardware_concurrency())))
+            : m_reactor_threads;
 
-        int reuse = 1;
-        ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-        if (bind_family == AF_INET6 && clean_host == "::") {
-            int v6only = 0;
-            ::setsockopt(listen_fd, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
+        m_reactors.clear();
+        m_reactors.reserve(num_reactors);
+        m_using_reuseport = false;
+        m_rr_next.store(0, std::memory_order_relaxed);
+
+        // Try shared-nothing SO_REUSEPORT (one listen socket per reactor) when port > 0.
+        // 當 port > 0 且支援 SO_REUSEPORT 時，嘗試為每個 Reactor 各自綁定獨立監聽 Socket。
+        std::vector<socket_t> listen_fds;
+#if defined(SO_REUSEPORT)
+        if (port > 0 && num_reactors > 1) {
+            bool all_ok = true;
+            listen_fds.reserve(num_reactors);
+            for (std::size_t i = 0; i < num_reactors; ++i) {
+                const socket_t fd = create_posix_listen_socket(bind_addr, bind_addr_len, bind_family, clean_host, true);
+                if (fd == invalid_socket) {
+                    all_ok = false;
+                    break;
+                }
+                listen_fds.push_back(fd);
+            }
+            if (all_ok) {
+                m_using_reuseport = true;
+            } else {
+                for (const socket_t fd : listen_fds) {
+                    close_socket(fd);
+                }
+                listen_fds.clear();
+            }
         }
-        set_nonblocking(listen_fd);
+#endif
 
-        if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&bind_addr), bind_addr_len) == socket_error_val) {
-            close_socket(listen_fd);
-            return false;
+        if (listen_fds.empty()) {
+            const socket_t single_fd = create_posix_listen_socket(bind_addr, bind_addr_len, bind_family, clean_host, false);
+            if (single_fd == invalid_socket) {
+                return false;
+            }
+            listen_fds.push_back(single_fd);
         }
 
-        if (::listen(listen_fd, SOMAXCONN) == socket_error_val) {
-            close_socket(listen_fd);
-            return false;
-        }
-
+        for (std::size_t i = 0; i < num_reactors; ++i) {
+            auto r = std::make_unique<PosixReactor>();
+            r->id = i;
 #if defined(HTTPLIB23_PLATFORM_LINUX)
 #if HTTPLIB23_HAS_IO_URING && defined(HTTPLIB23_USE_IO_URING)
-        m_multiplexer = std::make_unique<detail::IoUringMultiplexer>();
+            r->multiplexer = std::make_unique<detail::IoUringMultiplexer>();
 #else
-        m_multiplexer = std::make_unique<detail::EpollMultiplexer>();
+            r->multiplexer = std::make_unique<detail::EpollMultiplexer>();
 #endif
 #elif defined(HTTPLIB23_PLATFORM_MACOS)
-        m_multiplexer = std::make_unique<detail::KqueueMultiplexer>();
+            r->multiplexer = std::make_unique<detail::KqueueMultiplexer>();
 #endif
-        if (!m_multiplexer || !m_multiplexer->add_socket(listen_fd)) {
-            close_socket(listen_fd);
-            return false;
+            if (!r->multiplexer) {
+                for (const socket_t fd : listen_fds) close_socket(fd);
+                for (auto& existing : m_reactors) {
+                    if (existing->listen_fd != invalid_socket) close_socket(existing->listen_fd);
+                }
+                m_reactors.clear();
+                return false;
+            }
+            if (i < listen_fds.size()) {
+                r->listen_fd = listen_fds[i];
+                if (!r->multiplexer->add_socket(r->listen_fd)) {
+                    for (std::size_t j = i; j < listen_fds.size(); ++j) close_socket(listen_fds[j]);
+                    for (auto& existing : m_reactors) {
+                        if (existing->listen_fd != invalid_socket) close_socket(existing->listen_fd);
+                    }
+                    m_reactors.clear();
+                    return false;
+                }
+                r->listen_registered = true;
+            }
+            m_reactors.push_back(std::move(r));
         }
 
-        m_listen_socket.store(listen_fd, std::memory_order_release);
-        m_running = true;
+        m_listen_socket.store(m_reactors[0]->listen_fd, std::memory_order_release);
+        m_running.store(true, std::memory_order_release);
         m_accepting.store(true, std::memory_order_release);
         m_pool = std::make_unique<ThreadPool>();
-        m_poll_thread = std::thread([this]() { posix_poll_loop(); });
-        m_watchdog_thread = std::thread([this]() { timeout_watchdog_loop(); });
+
+        for (std::size_t i = 0; i < m_reactors.size(); ++i) {
+            PosixReactor* r_ptr = m_reactors[i].get();
+            r_ptr->thread = std::thread([this, r_ptr]() { posix_reactor_loop(*r_ptr); });
+        }
         return true;
 #endif
     }
@@ -419,9 +514,10 @@ public:
             close_socket(listen_fd);
         }
 #else
-        const socket_t listen_fd = m_listen_socket.load(std::memory_order_acquire);
-        if (listen_fd != invalid_socket && m_multiplexer) {
-            m_multiplexer->remove_socket(listen_fd);
+        for (auto& r : m_reactors) {
+            if (r && r->multiplexer) {
+                r->multiplexer->wake();
+            }
         }
 #endif
 
@@ -435,6 +531,7 @@ public:
             const auto flush_wait = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
             while (std::chrono::steady_clock::now() < flush_wait) {
                 bool any_writing = false;
+#if defined(HTTPLIB23_PLATFORM_WINDOWS)
                 {
                     std::lock_guard<std::mutex> lock(m_session_mutex);
                     for (const auto& kv : m_sessions) {
@@ -444,6 +541,15 @@ public:
                         }
                     }
                 }
+#else
+                for (const auto& r : m_reactors) {
+                    if (r && (r->pending_writes.load(std::memory_order_acquire) > 0 ||
+                              r->pending_cross_writes.load(std::memory_order_acquire) > 0)) {
+                        any_writing = true;
+                        break;
+                    }
+                }
+#endif
                 if (!any_writing) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
@@ -457,13 +563,53 @@ public:
         if (m_watchdog_thread.joinable()) m_watchdog_thread.join();
 
 #if !defined(HTTPLIB23_PLATFORM_WINDOWS)
-        // Join POSIX poll thread before closing listen/client sockets so no concurrent recv/accept races with close.
-        // 在關閉監聽與客戶端 Socket 之前先回收 POSIX poll 執行緒，避免 close 與 recv/accept 發生資料競爭。
-        if (m_poll_thread.joinable()) m_poll_thread.join();
-        const socket_t closing_listen_fd = m_listen_socket.exchange(invalid_socket, std::memory_order_acq_rel);
-        if (closing_listen_fd != invalid_socket) {
-            close_socket(closing_listen_fd);
+        for (auto& r : m_reactors) {
+            if (r && r->multiplexer) {
+                r->multiplexer->wake();
+            }
         }
+        // Stop worker pool after signaling stop so no SSE handler queues onto dead reactors.
+        for (auto& r : m_reactors) {
+            if (r && r->thread.joinable()) {
+                r->thread.join();
+            }
+        }
+        m_pool.reset();
+        for (auto& r : m_reactors) {
+            if (!r) continue;
+            std::vector<socket_t> socks;
+            socks.reserve(r->sessions.size());
+            for (const auto& kv : r->sessions) {
+                socks.push_back(kv.first);
+            }
+            for (const socket_t sock : socks) {
+                remove_session_on_reactor(*r, sock);
+            }
+            {
+                std::lock_guard<std::mutex> lock(r->inbox_mutex);
+                for (const auto& pa : r->pending_accepts) {
+                    close_socket(pa.sock);
+                }
+                r->pending_accepts.clear();
+            }
+            {
+                std::lock_guard<std::mutex> lock(r->cross_write_mutex);
+                for (auto& cw : r->cross_writes) {
+                    cw.chunk.close_file_handle();
+                }
+                r->cross_writes.clear();
+                r->pending_cross_writes.store(0, std::memory_order_relaxed);
+            }
+            if (r->listen_fd != invalid_socket) {
+                close_socket(r->listen_fd);
+                r->listen_fd = invalid_socket;
+            }
+            r->multiplexer.reset();
+        }
+        m_listen_socket.store(invalid_socket, std::memory_order_release);
+        m_reactors.clear();
+        m_active_connections.store(0, std::memory_order_release);
+        return;
 #endif
 
         // Cancel & close all active client sessions before waking IOCP workers.
@@ -515,9 +661,6 @@ public:
             m_iocp = INVALID_HANDLE_VALUE;
         }
         m_pool.reset();
-#else
-        m_pool.reset();
-        m_multiplexer.reset();
 #endif
     }
 
@@ -540,13 +683,63 @@ private:
     }
 
 #if !defined(HTTPLIB23_PLATFORM_WINDOWS)
-    static auto clear_posix_write_queue(const std::shared_ptr<ConnectionSession>& session) noexcept -> void {
+    static auto create_posix_listen_socket(
+        const sockaddr_storage& bind_addr,
+        const socklen_t bind_addr_len,
+        const int bind_family,
+        const std::string& clean_host,
+        const bool enable_reuseport
+    ) noexcept -> socket_t {
+        const socket_t fd = ::socket(bind_family, SOCK_STREAM, IPPROTO_TCP);
+        if (fd == invalid_socket) return invalid_socket;
+
+        int reuse = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+#if defined(SO_REUSEPORT)
+        if (enable_reuseport) {
+            int reuseport = 1;
+            if (::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, reinterpret_cast<const char*>(&reuseport), sizeof(reuseport)) != 0) {
+                close_socket(fd);
+                return invalid_socket;
+            }
+        }
+#else
+        (void)enable_reuseport;
+#endif
+        if (bind_family == AF_INET6 && clean_host == "::") {
+            int v6only = 0;
+            ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
+        }
+        set_nonblocking(fd);
+
+        if (::bind(fd, reinterpret_cast<const sockaddr*>(&bind_addr), bind_addr_len) == socket_error_val) {
+            close_socket(fd);
+            return invalid_socket;
+        }
+
+        if (::listen(fd, SOMAXCONN) == socket_error_val) {
+            close_socket(fd);
+            return invalid_socket;
+        }
+        return fd;
+    }
+
+    static auto set_session_writing(PosixReactor& reactor, const std::shared_ptr<ConnectionSession>& session, const bool writing) noexcept -> void {
+        const bool prev = session->is_writing.exchange(writing, std::memory_order_acq_rel);
+        if (!prev && writing) {
+            reactor.pending_writes.fetch_add(1, std::memory_order_acq_rel);
+        } else if (prev && !writing) {
+            reactor.pending_writes.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
+
+    static auto clear_posix_write_queue(PosixReactor& reactor, const std::shared_ptr<ConnectionSession>& session) noexcept -> void {
         for (auto& ch : session->write_queue) {
             ch.close_file_handle();
         }
         session->write_queue.clear();
         session->write_in_progress = false;
-        session->is_writing.store(false, std::memory_order_release);
+        set_session_writing(reactor, session, false);
     }
 
     static auto advance_posix_chunk(WriteChunk& front, std::size_t remaining) noexcept -> void {
@@ -580,19 +773,37 @@ private:
         close_socket(client_sock);
     }
 
-    auto set_posix_write_interest(const std::shared_ptr<ConnectionSession>& session, const bool enable) noexcept -> void {
-        if (!session || !m_multiplexer || session->closed.load(std::memory_order_acquire)) return;
+    static auto set_posix_write_interest(PosixReactor& reactor, const std::shared_ptr<ConnectionSession>& session, const bool enable) noexcept -> void {
+        if (!session || !reactor.multiplexer || session->closed.load(std::memory_order_acquire)) return;
         if (session->write_interest != enable) {
             session->write_interest = enable;
-            (void)m_multiplexer->set_write_interest(session->socket, enable);
+            (void)reactor.multiplexer->set_write_interest(session->socket, enable);
         }
+    }
+
+    auto remove_session_on_reactor(PosixReactor& reactor, const socket_t sock) noexcept -> void {
+        const auto it = reactor.sessions.find(sock);
+        if (it == reactor.sessions.end()) return;
+        std::shared_ptr<ConnectionSession> session = std::move(it->second);
+        reactor.sessions.erase(it);
+        if (m_active_connections.load(std::memory_order_acquire) > 0) {
+            m_active_connections.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        if (!session) return;
+        std::lock_guard<std::mutex> wlock(session->write_mutex);
+        if (session->closed.exchange(true, std::memory_order_acq_rel)) return;
+        clear_posix_write_queue(reactor, session);
+        if (reactor.multiplexer) {
+            reactor.multiplexer->remove_socket(sock);
+        }
+        close_socket(sock);
     }
 
     /// <summary>
     /// Drives the POSIX per-session async write queue using non-blocking writev() and zero-copy sendfile().
     /// 使用非阻塞 writev() 與零拷貝 sendfile() 推進 POSIX 每連線非同步寫入佇列。
     /// </summary>
-    auto drive_posix_writes(const std::shared_ptr<ConnectionSession>& session) noexcept -> void {
+    auto drive_posix_writes(PosixReactor& reactor, const std::shared_ptr<ConnectionSession>& session) noexcept -> void {
         if (!session || session->closed.load(std::memory_order_acquire)) return;
 
         bool need_close = false;
@@ -605,8 +816,6 @@ private:
                 WriteChunk& front = session->write_queue.front();
 
                 if (front.is_file) {
-                    // Step 1: flush serialized HTTP response headers before streaming file bytes.
-                    // 步驟 1：先送出已序列化的 HTTP 回應標頭，再串流檔案內容。
                     while (front.header_offset < front.header.size()) {
                         const char* ptr = front.header.data() + front.header_offset;
                         const std::size_t rem = front.header.size() - front.header_offset;
@@ -623,27 +832,25 @@ private:
                             if (err == EINTR) continue;
                             if (err == EAGAIN || err == EWOULDBLOCK) {
                                 session->write_in_progress = true;
-                                session->is_writing.store(true, std::memory_order_release);
-                                set_posix_write_interest(session, true);
+                                set_session_writing(reactor, session, true);
+                                set_posix_write_interest(reactor, session, true);
                                 return;
                             }
-                            clear_posix_write_queue(session);
+                            clear_posix_write_queue(reactor, session);
                             write_error = true;
                             break;
                         } else {
-                            clear_posix_write_queue(session);
+                            clear_posix_write_queue(reactor, session);
                             write_error = true;
                             break;
                         }
                     }
                     if (write_error) break;
 
-                    // Step 2: stream file range via OS zero-copy sendfile().
-                    // 步驟 2：透過作業系統零拷貝 sendfile() 串流檔案區段。
                     if (front.file_fd < 0) {
                         front.file_fd = ::open(front.file_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
                         if (front.file_fd < 0) {
-                            clear_posix_write_queue(session);
+                            clear_posix_write_queue(reactor, session);
                             write_error = true;
                             break;
                         }
@@ -667,12 +874,11 @@ private:
                                 would_block = true;
                                 break;
                             }
-                            clear_posix_write_queue(session);
+                            clear_posix_write_queue(reactor, session);
                             write_error = true;
                             break;
                         } else {
-                            // Unexpected EOF before expected length.
-                            clear_posix_write_queue(session);
+                            clear_posix_write_queue(reactor, session);
                             write_error = true;
                             break;
                         }
@@ -691,16 +897,16 @@ private:
                                 would_block = true;
                                 break;
                             }
-                            clear_posix_write_queue(session);
+                            clear_posix_write_queue(reactor, session);
                             write_error = true;
                             break;
                         } else if (len == 0) {
-                            clear_posix_write_queue(session);
+                            clear_posix_write_queue(reactor, session);
                             write_error = true;
                             break;
                         }
 #else
-                        clear_posix_write_queue(session);
+                        clear_posix_write_queue(reactor, session);
                         write_error = true;
                         break;
 #endif
@@ -708,8 +914,8 @@ private:
                     if (write_error) break;
                     if (would_block) {
                         session->write_in_progress = true;
-                        session->is_writing.store(true, std::memory_order_release);
-                        set_posix_write_interest(session, true);
+                        set_session_writing(reactor, session, true);
+                        set_posix_write_interest(reactor, session, true);
                         return;
                     }
                 } else {
@@ -738,15 +944,15 @@ private:
                             if (err == EINTR) continue;
                             if (err == EAGAIN || err == EWOULDBLOCK) {
                                 session->write_in_progress = true;
-                                session->is_writing.store(true, std::memory_order_release);
-                                set_posix_write_interest(session, true);
+                                set_session_writing(reactor, session, true);
+                                set_posix_write_interest(reactor, session, true);
                                 return;
                             }
-                            clear_posix_write_queue(session);
+                            clear_posix_write_queue(reactor, session);
                             write_error = true;
                             break;
                         } else {
-                            clear_posix_write_queue(session);
+                            clear_posix_write_queue(reactor, session);
                             write_error = true;
                             break;
                         }
@@ -758,8 +964,8 @@ private:
                     const bool close_after = front.close_after;
                     session->write_queue.pop_front();
                     if (close_after) {
-                        clear_posix_write_queue(session);
-                        set_posix_write_interest(session, false);
+                        clear_posix_write_queue(reactor, session);
+                        set_posix_write_interest(reactor, session, false);
                         need_close = true;
                         break;
                     }
@@ -768,30 +974,68 @@ private:
 
             if (!need_close && !write_error) {
                 session->write_in_progress = false;
-                session->is_writing.store(false, std::memory_order_release);
-                set_posix_write_interest(session, false);
+                set_session_writing(reactor, session, false);
+                set_posix_write_interest(reactor, session, false);
             }
         }
 
         if (need_close) {
             ::shutdown(session->socket, SHUT_WR);
-            remove_session(session->socket);
+            remove_session_on_reactor(reactor, session->socket);
         } else if (write_error) {
-            remove_session(session->socket);
+            remove_session_on_reactor(reactor, session->socket);
         }
     }
 
     auto enqueue_write_posix(const std::shared_ptr<ConnectionSession>& session, WriteChunk chunk) noexcept -> bool {
         if (!session || session->closed.load(std::memory_order_acquire)) return false;
-        {
-            std::lock_guard<std::mutex> lock(session->write_mutex);
-            if (session->closed.load(std::memory_order_acquire)) return false;
-            session->write_queue.push_back(std::move(chunk));
-            session->write_in_progress = true;
-            session->is_writing.store(true, std::memory_order_release);
+        const std::size_t target_id = session->reactor_id;
+        if (target_id >= m_reactors.size() || !m_reactors[target_id]) return false;
+
+        PosixReactor& reactor = *m_reactors[target_id];
+        if (current_posix_reactor() == &reactor) {
+            {
+                std::lock_guard<std::mutex> lock(session->write_mutex);
+                if (session->closed.load(std::memory_order_acquire)) return false;
+                session->write_queue.push_back(std::move(chunk));
+                session->write_in_progress = true;
+                set_session_writing(reactor, session, true);
+            }
+            drive_posix_writes(reactor, session);
+            return true;
         }
-        drive_posix_writes(session);
+
+        if (!m_running.load(std::memory_order_acquire)) return false;
+        {
+            std::lock_guard<std::mutex> lock(reactor.cross_write_mutex);
+            typename PosixReactor::CrossWrite cw{};
+            cw.session = session;
+            cw.chunk = std::move(chunk);
+            reactor.cross_writes.push_back(std::move(cw));
+            reactor.pending_cross_writes.fetch_add(1, std::memory_order_acq_rel);
+        }
+        if (reactor.multiplexer) {
+            reactor.multiplexer->wake();
+        }
         return true;
+    }
+
+    auto register_client_on_reactor(PosixReactor& reactor, const socket_t client_sock, std::string remote_ip) noexcept -> void {
+        if (m_limits.max_connections > 0 &&
+            m_active_connections.load(std::memory_order_acquire) >= m_limits.max_connections) {
+            write_503_nonblocking(client_sock);
+            return;
+        }
+
+        auto session = m_session_pool->acquire(client_sock);
+        session->reactor_id = reactor.id;
+        session->remote_ip = std::move(remote_ip);
+        reactor.sessions[client_sock] = session;
+        m_active_connections.fetch_add(1, std::memory_order_acq_rel);
+
+        if (!reactor.multiplexer->add_socket(client_sock)) {
+            remove_session_on_reactor(reactor, client_sock);
+        }
     }
 #endif
 
@@ -1451,18 +1695,83 @@ private:
         }
     }
 #else
-    void posix_poll_loop() noexcept {
-        while (m_running) {
-            m_multiplexer->poll_events(50, [this](socket_t fd, bool is_read, bool is_write, bool is_error) {
-                if (!m_running) return;
+    auto posix_reactor_loop(PosixReactor& reactor) noexcept -> void {
+        current_posix_reactor() = &reactor;
+        reactor.last_watchdog_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()
+        ).count();
 
-                const socket_t listen_fd = m_listen_socket.load(std::memory_order_acquire);
-                if (listen_fd != invalid_socket && fd == listen_fd) {
+        while (m_running.load(std::memory_order_acquire)) {
+            // Stop accepting immediately when graceful shutdown begins.
+            if (!m_accepting.load(std::memory_order_acquire) && reactor.listen_registered) {
+                reactor.multiplexer->remove_socket(reactor.listen_fd);
+                reactor.listen_registered = false;
+            }
+
+            // Drain accepted sockets dispatched from reactor 0 (round-robin fallback).
+            std::vector<typename PosixReactor::PendingAccept> new_accepts;
+            {
+                std::lock_guard<std::mutex> lock(reactor.inbox_mutex);
+                if (!reactor.pending_accepts.empty()) {
+                    new_accepts.swap(reactor.pending_accepts);
+                }
+            }
+            for (auto& pa : new_accepts) {
+                register_client_on_reactor(reactor, pa.sock, std::move(pa.remote_ip));
+            }
+
+            // Drain cross-thread writes (e.g. SSE events from worker ThreadPool).
+            std::vector<typename PosixReactor::CrossWrite> xwrites;
+            {
+                std::lock_guard<std::mutex> lock(reactor.cross_write_mutex);
+                if (!reactor.cross_writes.empty()) {
+                    xwrites.swap(reactor.cross_writes);
+                }
+            }
+            for (auto& cw : xwrites) {
+                reactor.pending_cross_writes.fetch_sub(1, std::memory_order_acq_rel);
+                if (auto s = cw.session.lock()) {
+                    if (!s->closed.load(std::memory_order_acquire)) {
+                        {
+                            std::lock_guard<std::mutex> lock(s->write_mutex);
+                            if (!s->closed.load(std::memory_order_acquire)) {
+                                s->write_queue.push_back(std::move(cw.chunk));
+                                s->write_in_progress = true;
+                                set_session_writing(reactor, s, true);
+                            }
+                        }
+                        drive_posix_writes(reactor, s);
+                    }
+                }
+            }
+
+            // Per-reactor idle connection watchdog (lock-free, no global watchdog thread).
+            const std::int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()
+            ).count();
+            if (now_ms - reactor.last_watchdog_ms >= 2000) {
+                reactor.last_watchdog_ms = now_ms;
+                const std::int64_t timeout_ms = std::chrono::duration_cast<std::chrono::milliseconds>(CONNECTION_TIMEOUT).count();
+                std::vector<socket_t> timed_out;
+                for (const auto& pair : reactor.sessions) {
+                    if (now_ms - pair.second->get_last_active_ms() > timeout_ms) {
+                        timed_out.push_back(pair.first);
+                    }
+                }
+                for (const socket_t sock : timed_out) {
+                    remove_session_on_reactor(reactor, sock);
+                }
+            }
+
+            reactor.multiplexer->poll_events(50, [this, &reactor](socket_t fd, bool is_read, bool is_write, bool is_error) {
+                if (!m_running.load(std::memory_order_acquire)) return;
+
+                if (reactor.listen_fd != invalid_socket && fd == reactor.listen_fd) {
                     if (is_read) {
                         while (m_accepting.load(std::memory_order_acquire)) {
                             sockaddr_storage client_addr{};
                             socklen_t addr_len = sizeof(client_addr);
-                            const socket_t client_sock = ::accept(listen_fd, reinterpret_cast<sockaddr*>(&client_addr), &addr_len);
+                            const socket_t client_sock = ::accept(reactor.listen_fd, reinterpret_cast<sockaddr*>(&client_addr), &addr_len);
                             if (client_sock == invalid_socket) {
                                 break;
                             }
@@ -1474,89 +1783,87 @@ private:
                             int opt = 1;
                             ::setsockopt(client_sock, SOL_SOCKET, SO_NOSIGPIPE, &opt, sizeof(opt));
 #endif
+                            std::string remote_ip = format_sockaddr_ip(reinterpret_cast<const sockaddr*>(&client_addr));
 
-                            if (m_limits.max_connections > 0 &&
-                                m_active_connections.load(std::memory_order_acquire) >= m_limits.max_connections) {
-                                write_503_nonblocking(client_sock);
-                                continue;
-                            }
-
-                            auto session = m_session_pool->acquire(client_sock);
-                            session->remote_ip = format_sockaddr_ip(reinterpret_cast<const sockaddr*>(&client_addr));
-                            {
-                                std::lock_guard<std::mutex> lock(m_session_mutex);
-                                m_sessions[client_sock] = session;
-                                m_active_connections.fetch_add(1, std::memory_order_acq_rel);
-                            }
-
-                            if (!m_multiplexer->add_socket(client_sock)) {
-                                remove_session(client_sock);
-                            }
-                        }
-                    }
-                } else {
-                    std::shared_ptr<ConnectionSession> session;
-                    {
-                        std::lock_guard<std::mutex> lock(m_session_mutex);
-                        const auto it = m_sessions.find(fd);
-                        if (it != m_sessions.end()) {
-                            session = it->second;
-                        }
-                    }
-                    if (!session) return;
-
-                    if (is_write) {
-                        drive_posix_writes(session);
-                        if (session->closed.load(std::memory_order_acquire)) {
-                            return;
-                        }
-                    }
-
-                    if (is_read && !session->closing_after_write) {
-                        char buf[8192];
-                        bool peer_closed = false;
-
-                        while (true) {
-                            const ssize_t bytes_read = ::recv(fd, buf, sizeof(buf), 0);
-                            if (bytes_read > 0) {
-                                if (!process_read_bytes(session, buf, static_cast<std::size_t>(bytes_read))) {
-                                    // Preserve session if a close_after WriteChunk is still flushing.
-                                    // 若仍有 close_after WriteChunk 待送出，保留連線待寫完後才關閉。
-                                    if (session->is_writing.load(std::memory_order_acquire)) {
-                                        session->closing_after_write = true;
-                                    } else {
-                                        peer_closed = true;
-                                    }
-                                    break;
-                                }
-                            } else if (bytes_read == 0) {
-                                peer_closed = true;
-                                break;
+                            if (m_using_reuseport || m_reactors.size() <= 1) {
+                                register_client_on_reactor(reactor, client_sock, std::move(remote_ip));
                             } else {
-                                const int err = get_last_socket_error();
-                                if (err == EINTR) continue;
-                                if (err == EAGAIN || err == EWOULDBLOCK) {
-                                    break;
+                                const std::size_t idx = m_rr_next.fetch_add(1, std::memory_order_relaxed) % m_reactors.size();
+                                if (idx == reactor.id) {
+                                    register_client_on_reactor(reactor, client_sock, std::move(remote_ip));
+                                } else {
+                                    PosixReactor& target = *m_reactors[idx];
+                                    {
+                                        std::lock_guard<std::mutex> lock(target.inbox_mutex);
+                                        typename PosixReactor::PendingAccept pa{};
+                                        pa.sock = client_sock;
+                                        pa.remote_ip = std::move(remote_ip);
+                                        target.pending_accepts.push_back(std::move(pa));
+                                    }
+                                    target.multiplexer->wake();
                                 }
-                                peer_closed = true;
-                                break;
                             }
                         }
+                    }
+                    return;
+                }
 
-                        if (peer_closed) {
-                            remove_session(fd);
-                            return;
+                const auto it = reactor.sessions.find(fd);
+                if (it == reactor.sessions.end()) return;
+                std::shared_ptr<ConnectionSession> session = it->second;
+                if (!session) return;
+
+                if (is_write) {
+                    drive_posix_writes(reactor, session);
+                    if (session->closed.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                }
+
+                if (is_read && !session->closing_after_write) {
+                    char buf[8192];
+                    bool peer_closed = false;
+
+                    while (true) {
+                        const ssize_t bytes_read = ::recv(fd, buf, sizeof(buf), 0);
+                        if (bytes_read > 0) {
+                            if (!process_read_bytes(session, buf, static_cast<std::size_t>(bytes_read))) {
+                                if (session->is_writing.load(std::memory_order_acquire)) {
+                                    session->closing_after_write = true;
+                                } else {
+                                    peer_closed = true;
+                                }
+                                break;
+                            }
+                        } else if (bytes_read == 0) {
+                            peer_closed = true;
+                            break;
+                        } else {
+                            const int err = get_last_socket_error();
+                            if (err == EINTR) continue;
+                            if (err == EAGAIN || err == EWOULDBLOCK) {
+                                break;
+                            }
+                            peer_closed = true;
+                            break;
                         }
                     }
 
-                    if (is_error && !session->closed.load(std::memory_order_acquire)) {
-                        if (!session->is_writing.load(std::memory_order_acquire)) {
-                            remove_session(fd);
-                        }
+                    if (peer_closed) {
+                        remove_session_on_reactor(reactor, fd);
+                        return;
+                    }
+                }
+
+                if (is_error && !session->closed.load(std::memory_order_acquire)) {
+                    if (!session->is_writing.load(std::memory_order_acquire)) {
+                        remove_session_on_reactor(reactor, fd);
                     }
                 }
             });
         }
+
+        current_posix_reactor() = nullptr;
     }
 #endif
 
@@ -1587,6 +1894,13 @@ private:
     }
 
     auto remove_session(const socket_t sock) noexcept -> void {
+#if !defined(HTTPLIB23_PLATFORM_WINDOWS)
+        PosixReactor* cur = current_posix_reactor();
+        if (cur != nullptr) {
+            remove_session_on_reactor(*cur, sock);
+        }
+        return;
+#else
         std::shared_ptr<ConnectionSession> session;
         {
             std::lock_guard<std::mutex> lock(m_session_mutex);
@@ -1601,7 +1915,6 @@ private:
 
         if (!session) return;
 
-#if defined(HTTPLIB23_PLATFORM_WINDOWS)
         if (session->closed.exchange(true, std::memory_order_acq_rel)) return;
         ::CancelIoEx(reinterpret_cast<HANDLE>(sock), NULL);
         close_socket(sock);
@@ -1609,14 +1922,6 @@ private:
             std::lock_guard<std::mutex> wlock(session->write_mutex);
             clear_write_queue_locked(session);
         }
-#else
-        std::lock_guard<std::mutex> wlock(session->write_mutex);
-        if (session->closed.exchange(true, std::memory_order_acq_rel)) return;
-        clear_posix_write_queue(session);
-        if (m_multiplexer) {
-            m_multiplexer->remove_socket(sock);
-        }
-        close_socket(sock);
 #endif
     }
 
