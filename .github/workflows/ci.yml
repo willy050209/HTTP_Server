@@ -18,17 +18,22 @@ jobs:
       - run: python scripts/amalgamate.py --check
 
   windows-msvc:
-    name: Windows MSVC (C++14/17/20/23 + CMake)
+    name: Windows MSVC (C++14/17/20/23 + Schannel TLS + CMake)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: ilammy/msvc-dev-cmd@v1
-      - name: Run 4-standard MSVC test matrix
+      - name: Run 4-standard MSVC zero-dep test matrix
         shell: cmd
         run: build_and_test.bat
+      - name: Build & Test Schannel TLS (C++23)
+        shell: cmd
+        run: |
+          cl.exe /nologo /std:c++latest /W4 /WX /EHsc /utf-8 /DHTTPLIB23_ENABLE_TLS=1 /Iinclude src\test_runner.cpp /Fe:build\test_tls.exe /Fo:build\test_tls.obj ws2_32.lib secur32.lib crypt32.lib advapi32.lib
+          build\test_tls.exe
       - name: Configure, Build and Test with CMake
         run: |
-          cmake -B build/cmake-ci -DCMAKE_BUILD_TYPE=Release -DHTTPLIB23_BUILD_TESTS=ON
+          cmake -B build/cmake-ci -DCMAKE_BUILD_TYPE=Release -DHTTPLIB23_BUILD_TESTS=ON -DHTTPLIB23_ENABLE_TLS=ON
           cmake --build build/cmake-ci --config Release
           ctest --test-dir build/cmake-ci -C Release --output-on-failure
 
@@ -47,30 +52,55 @@ jobs:
           if [ "${{ matrix.compiler }}" = "clang++" ]; then
             sudo apt-get update && sudo apt-get install -y clang
           fi
-      - name: Build & Test (epoll)
+      - name: Build & Test (epoll zero-dep)
         run: |
           ${{ matrix.compiler }} -std=${{ matrix.std }} -O2 -pthread -Wall -Wextra src/test_runner.cpp -Iinclude -o build_test_epoll
           ./build_test_epoll
-      - name: Build & Test (io_uring C++23)
+      - name: Build & Test (io_uring Proactor C++23)
         if: matrix.std == 'c++23' && matrix.compiler == 'g++'
         run: |
-          g++ -std=c++23 -O2 -pthread -DHTTPLIB23_USE_IO_URING=1 src/test_runner.cpp -Iinclude -o build_test_uring
+          g++ -std=c++23 -O2 -pthread -Wall -Wextra -DHTTPLIB23_USE_IO_URING=1 src/test_runner.cpp -Iinclude -o build_test_uring
           ./build_test_uring
+
+  linux-features:
+    name: Linux Optional Features (OpenSSL TLS + zlib + zstd + CMake)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install optional deps
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev zlib1g-dev libzstd-dev pkg-config
+      - name: Build & Test (epoll + TLS + zlib + zstd)
+        run: |
+          g++ -std=c++23 -O2 -pthread -Wall -Wextra -DHTTPLIB23_ENABLE_TLS=1 -DHTTPLIB23_ENABLE_ZLIB=1 -DHTTPLIB23_ENABLE_ZSTD=1 src/test_runner.cpp -Iinclude -lssl -lcrypto -lz -lzstd -o build_test_epoll_feat
+          ./build_test_epoll_feat
+      - name: Build & Test (io_uring + TLS + zlib + zstd)
+        run: |
+          g++ -std=c++23 -O2 -pthread -Wall -Wextra -DHTTPLIB23_USE_IO_URING=1 -DHTTPLIB23_ENABLE_TLS=1 -DHTTPLIB23_ENABLE_ZLIB=1 -DHTTPLIB23_ENABLE_ZSTD=1 src/test_runner.cpp -Iinclude -lssl -lcrypto -lz -lzstd -o build_test_uring_feat
+          ./build_test_uring_feat
+      - name: Configure, Build and Test with CMake (All Features)
+        run: |
+          cmake -B build/cmake-ci -DCMAKE_BUILD_TYPE=Release -DHTTPLIB23_BUILD_TESTS=ON -DHTTPLIB23_USE_IO_URING=ON -DHTTPLIB23_ENABLE_TLS=ON -DHTTPLIB23_ENABLE_ZLIB=ON -DHTTPLIB23_ENABLE_ZSTD=ON
+          cmake --build build/cmake-ci -j
+          ctest --test-dir build/cmake-ci --output-on-failure
 
   linux-sanitizers-and-fuzz:
     name: Linux Clang ASan/UBSan/TSan & libFuzzer
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Clang
-        run: sudo apt-get update && sudo apt-get install -y clang
-      - name: ASan + UBSan
+      - name: Install Clang and optional deps
+        run: sudo apt-get update && sudo apt-get install -y clang libssl-dev zlib1g-dev libzstd-dev
+      - name: ASan + UBSan (epoll + TLS + zlib + zstd)
         run: |
-          clang++ -std=c++23 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -pthread src/test_runner.cpp -Iinclude -o build_test_asan
+          clang++ -std=c++23 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -pthread -DHTTPLIB23_ENABLE_TLS=1 -DHTTPLIB23_ENABLE_ZLIB=1 -DHTTPLIB23_ENABLE_ZSTD=1 src/test_runner.cpp -Iinclude -lssl -lcrypto -lz -lzstd -o build_test_asan
           ./build_test_asan
-      - name: TSan
+      - name: ASan + UBSan (io_uring + TLS + zlib + zstd)
         run: |
-          clang++ -std=c++23 -O1 -g -fno-omit-frame-pointer -fsanitize=thread -pthread src/test_runner.cpp -Iinclude -o build_test_tsan
+          clang++ -std=c++23 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -pthread -DHTTPLIB23_USE_IO_URING=1 -DHTTPLIB23_ENABLE_TLS=1 -DHTTPLIB23_ENABLE_ZLIB=1 -DHTTPLIB23_ENABLE_ZSTD=1 src/test_runner.cpp -Iinclude -lssl -lcrypto -lz -lzstd -o build_test_asan_uring
+          ./build_test_asan_uring
+      - name: TSan (epoll + TLS + zlib + zstd)
+        run: |
+          clang++ -std=c++23 -O1 -g -fno-omit-frame-pointer -fsanitize=thread -pthread -DHTTPLIB23_ENABLE_TLS=1 -DHTTPLIB23_ENABLE_ZLIB=1 -DHTTPLIB23_ENABLE_ZSTD=1 src/test_runner.cpp -Iinclude -lssl -lcrypto -lz -lzstd -o build_test_tsan
           ./build_test_tsan
       - name: libFuzzer smoke runs
         run: |
@@ -80,13 +110,23 @@ jobs:
           done
 
   macos-kqueue:
-    name: macOS AppleClang (kqueue C++23)
+    name: macOS AppleClang (kqueue + OpenSSL TLS + zlib)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build & Test (kqueue)
+      - name: Ensure OpenSSL is installed
+        run: |
+          if ! brew --prefix openssl@3 >/dev/null 2>&1; then
+            brew install openssl@3
+          fi
+      - name: Build & Test (kqueue zero-dep)
         run: |
           clang++ -std=c++23 -O2 main.cpp -Iinclude -o server
           ./server --test-mode
-          clang++ -std=c++23 -O2 src/test_runner.cpp -Iinclude -o test_runner
+          clang++ -std=c++23 -O2 -Wall -Wextra src/test_runner.cpp -Iinclude -o test_runner
           ./test_runner
+      - name: Build & Test (kqueue + OpenSSL TLS + zlib)
+        run: |
+          OPENSSL_PREFIX=$(brew --prefix openssl@3)
+          clang++ -std=c++23 -O2 -Wall -Wextra -DHTTPLIB23_ENABLE_TLS=1 -DHTTPLIB23_ENABLE_ZLIB=1 -Iinclude -I"${OPENSSL_PREFIX}/include" src/test_runner.cpp -L"${OPENSSL_PREFIX}/lib" -lssl -lcrypto -lz -o test_runner_tls
+          ./test_runner_tls
