@@ -11,6 +11,7 @@
 #include "compat.hpp"
 #include "utils.hpp"
 #include "websocket.hpp"
+#include "tls.hpp"
 
 namespace httplib23 {
 
@@ -38,6 +39,8 @@ struct WriteChunk {
     HANDLE file_handle{INVALID_HANDLE_VALUE};
     TRANSMIT_FILE_BUFFERS tf_buffers{};
     bool tf_in_flight{false};
+#else
+    int file_fd{-1};
 #endif
 
     /// <summary>
@@ -49,6 +52,11 @@ struct WriteChunk {
         if (file_handle != INVALID_HANDLE_VALUE) {
             ::CloseHandle(file_handle);
             file_handle = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (file_fd >= 0) {
+            ::close(file_fd);
+            file_fd = -1;
         }
 #endif
     }
@@ -136,12 +144,27 @@ struct ConnectionSession {
     std::mutex write_mutex{};
     std::deque<WriteChunk> write_queue{};
     bool write_in_progress{false};
+    std::atomic<bool> is_writing{false};
+    std::size_t reactor_id{0};
+    bool closing_after_write{false};
+#if defined(HTTPLIB23_ENABLE_TLS)
+    std::unique_ptr<detail::TlsServerSession> tls{};
+#endif
 
 #if defined(HTTPLIB23_PLATFORM_WINDOWS)
     IoContext read_io{};
     IoContext write_io{};
-    std::atomic<bool> is_writing{false};
     bool skip_iocp_on_success{false};
+#else
+    bool write_interest{false};
+#if defined(HTTPLIB23_PLATFORM_LINUX) && HTTPLIB23_HAS_IO_URING && defined(HTTPLIB23_USE_IO_URING)
+    std::uint32_t uring_conn_id{0};
+    bool uring_recv_in_flight{false};
+    bool uring_send_in_flight{false};
+    bool uring_poll_sendfile{false};
+    struct iovec uring_iov[2]{};
+    std::string uring_fallback_rx{};
+#endif
 #endif
 
     /// <summary>
@@ -176,13 +199,31 @@ struct ConnectionSession {
             write_queue.clear();
             write_in_progress = false;
         }
-#if defined(HTTPLIB23_PLATFORM_WINDOWS)
         is_writing.store(false, std::memory_order_relaxed);
+        reactor_id = 0;
+        closing_after_write = false;
+#if defined(HTTPLIB23_ENABLE_TLS)
+        tls.reset();
+#endif
+#if defined(HTTPLIB23_PLATFORM_WINDOWS)
         skip_iocp_on_success = false;
         read_io.socket = sock;
         read_io.owner.reset();
         write_io.socket = sock;
         write_io.owner.reset();
+#else
+        write_interest = false;
+#if defined(HTTPLIB23_PLATFORM_LINUX) && HTTPLIB23_HAS_IO_URING && defined(HTTPLIB23_USE_IO_URING)
+        uring_conn_id = 0;
+        uring_recv_in_flight = false;
+        uring_send_in_flight = false;
+        uring_poll_sendfile = false;
+        uring_iov[0].iov_base = nullptr;
+        uring_iov[0].iov_len = 0;
+        uring_iov[1].iov_base = nullptr;
+        uring_iov[1].iov_len = 0;
+        uring_fallback_rx.clear();
+#endif
 #endif
         touch();
     }

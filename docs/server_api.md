@@ -174,7 +174,7 @@ server.Post("/api/v1/users", "建立新用戶")
 | `file` | 零拷貝檔案回應規格 (`FileResponseSpec`) |
 | `keep_alive` | 是否保持長連線 (預設為 `true`) |
 | `set_content(content, content_type)` | 設定回應 Body 與 Content-Type (內建 CRLF 注入防禦) |
-| `set_file(path, content_type, offset, length, total_size)` | 設定檔案區段零拷貝傳輸 (Windows `TransmitFile` / POSIX 讀取回退) |
+| `set_file(path, content_type, offset, length, total_size)` | 設定檔案區段零拷貝傳輸 (Windows `TransmitFile` / Linux & macOS `sendfile()`) |
 | `set_chunked(enable = true)` | 啟用或停用 Chunked 傳輸編碼標頭 |
 | `set_json(json_content)` | 便捷設定 JSON 回應 (自動填入 `application/json; charset=utf-8`) |
 | `set_header(key, value)` | 設定自訂 Response Header (內建 CRLF 注入防禦) |
@@ -203,6 +203,28 @@ server.Use([](httplib23::Request& req, httplib23::Response& res) -> bool {
     }
     return true; // 繼續交由下一個中間件或 Route Handler
 });
+```
+
+### 5.1.1 後置回應中介層 (`UseAfter`) 與 gzip/zstd 壓縮 (`enable_compression`)
+透過 `server.UseAfter(...)` 註冊於路由處理後、序列化前執行之中介層；若編譯時啟用 `-DHTTPLIB23_ENABLE_ZLIB=1` 或 `-DHTTPLIB23_ENABLE_ZSTD=1`，可一鍵啟用依 `Accept-Encoding` q-value 協商之自動壓縮（自動略過 SSE、WebSocket、零拷貝靜態檔、已壓縮 MIME 與低於門檻之回應）：
+
+```cpp
+httplib23::CompressionOptions comp;
+comp.min_size = 1024;
+server.enable_compression(comp);
+```
+
+### 5.1.2 POSIX 多核心 Reactor 與雙後端 TLS (`set_reactor_threads` / `listen_tls`)
+```cpp
+// 指定 POSIX 每核心 Reactor 執行緒數（0 = 自動偵測硬體核心數，支援 SO_REUSEPORT）
+server.set_reactor_threads(4);
+
+// 啟用選配 TLS（需編譯旗標 -DHTTPLIB23_ENABLE_TLS=1；Windows Schannel / POSIX OpenSSL）
+httplib23::TlsServerOptions tls;
+tls.cert_file = "server.crt"; // POSIX OpenSSL PEM
+tls.key_file  = "server.key";
+// tls.pfx_file = "server.pfx"; // Windows Schannel PFX
+server.listen_tls("0.0.0.0", 8443, tls);
 ```
 
 ### 5.2 全域例外安全保護 (Fail-Safe Exception Handling)

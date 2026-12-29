@@ -160,3 +160,20 @@ if (res) {
 ### 跨 C++ 標準無縫支援
 - 在 **C++23** 中，底層採用標準庫 `std::expected` 與 `std::unexpected`。
 - 在 **C++20 / C++17 / C++14 / C++11** 中，底層無縫替換為 `httplib23::compat::expected`，開發者程式碼完全無須改動！
+
+---
+
+## 5. HTTPS / `wss://` TLS 連線（`-DHTTPLIB23_ENABLE_TLS=1`）
+
+當編譯時啟用 `-DHTTPLIB23_ENABLE_TLS=1`，傳入 `https://` 或 `wss://` URL 會自動啟用 TLS（預設通訊埠 `443`，並預設開啟 `verify_peer = true` 憑證驗證）：
+
+```cpp
+httplib23::Client client("https://api.example.com");
+httplib23::TlsClientOptions tls_opts;
+tls_opts.enabled = true;
+tls_opts.verify_peer = true;
+tls_opts.ca_file = "/path/to/ca.pem"; // OpenSSL 可自訂 CA bundle
+client.set_tls_options(tls_opts);
+
+auto res = client.Get("/v1/status");
+```

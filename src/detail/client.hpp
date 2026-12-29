@@ -11,6 +11,7 @@
 
 #include "http_message.hpp"
 #include "utils.hpp"
+#include "tls.hpp"
 
 namespace httplib23 {
 
@@ -38,12 +39,16 @@ private:
     struct PooledSocket {
         socket_t sock{invalid_socket};
         std::chrono::steady_clock::time_point last_used{};
+#if defined(HTTPLIB23_ENABLE_TLS)
+        std::shared_ptr<detail::TlsClientSession> tls{};
+#endif
     };
 
     std::string m_host{};
     std::uint16_t m_port{80};
     bool m_is_ipv6_literal{false};
     ClientOptions m_options{};
+    TlsClientOptions m_tls_options{};
     NetworkContext m_net_ctx{};
 
     std::mutex m_pool_mutex{};
@@ -88,22 +93,27 @@ private:
 #endif
     }
 
-    auto acquire_pooled_socket() noexcept -> socket_t {
-        if (!m_options.keep_alive) return invalid_socket;
+    auto acquire_pooled_socket() noexcept -> PooledSocket {
+        PooledSocket empty{};
+        if (!m_options.keep_alive) return empty;
         const auto now = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> lock(m_pool_mutex);
         while (!m_idle_pool.empty()) {
-            const PooledSocket ps = m_idle_pool.back();
+            PooledSocket ps = std::move(m_idle_pool.back());
             m_idle_pool.pop_back();
             if (now - ps.last_used <= m_options.idle_timeout) {
-                return ps.sock;
+                return ps;
             }
             close_socket(ps.sock);
         }
-        return invalid_socket;
+        return empty;
     }
 
+#if defined(HTTPLIB23_ENABLE_TLS)
+    auto return_pooled_socket(const socket_t sock, std::shared_ptr<detail::TlsClientSession> tls_sess) noexcept -> void {
+#else
     auto return_pooled_socket(const socket_t sock) noexcept -> void {
+#endif
         if (sock == invalid_socket) return;
         if (!m_options.keep_alive || m_options.max_idle_connections == 0) {
             close_socket(sock);
@@ -114,7 +124,13 @@ private:
             close_socket(sock);
             return;
         }
-        m_idle_pool.push_back(PooledSocket{sock, std::chrono::steady_clock::now()});
+        PooledSocket ps{};
+        ps.sock = sock;
+        ps.last_used = std::chrono::steady_clock::now();
+#if defined(HTTPLIB23_ENABLE_TLS)
+        ps.tls = std::move(tls_sess);
+#endif
+        m_idle_pool.push_back(std::move(ps));
     }
 
     auto connect_with_timeout() const noexcept -> socket_t {
@@ -221,8 +237,12 @@ private:
     ) noexcept -> SingleAttemptResult {
         SingleAttemptResult attempt{};
 
-        socket_t sock = acquire_pooled_socket();
+        PooledSocket pooled = acquire_pooled_socket();
+        socket_t sock = pooled.sock;
         const bool from_pool = (sock != invalid_socket);
+#if defined(HTTPLIB23_ENABLE_TLS)
+        std::shared_ptr<detail::TlsClientSession> tls_sess = std::move(pooled.tls);
+#endif
         if (!from_pool) {
             sock = connect_with_timeout();
             if (sock == invalid_socket) {
@@ -230,9 +250,38 @@ private:
                 attempt.error = "Failed to connect to host";
                 return attempt;
             }
+            if (m_tls_options.enabled) {
+#if defined(HTTPLIB23_ENABLE_TLS)
+                tls_sess = std::make_shared<detail::TlsClientSession>();
+                if (!tls_sess->handshake(sock, m_host, m_tls_options)) {
+                    close_socket(sock);
+                    attempt.pre_send_failure = true;
+                    attempt.error = "TLS handshake failed";
+                    return attempt;
+                }
+#else
+                close_socket(sock);
+                attempt.pre_send_failure = true;
+                attempt.error = "TLS not enabled at compile time (-DHTTPLIB23_ENABLE_TLS)";
+                return attempt;
+#endif
+            }
         } else {
             set_socket_io_timeouts(sock);
         }
+
+        auto transport_send = [&](const string_view d) noexcept -> bool {
+#if defined(HTTPLIB23_ENABLE_TLS)
+            if (tls_sess) return tls_sess->send_all(sock, d);
+#endif
+            return send_all(sock, d);
+        };
+        auto transport_recv = [&](char* b, const std::size_t cap) noexcept -> ssize_t {
+#if defined(HTTPLIB23_ENABLE_TLS)
+            if (tls_sess) return tls_sess->recv_some(sock, b, cap);
+#endif
+            return ::recv(sock, b, static_cast<int>(cap), 0);
+        };
 
         std::string req_str;
         req_str.reserve(256 + body.size());
@@ -262,7 +311,7 @@ private:
             req_str.append(body.data(), body.size());
         }
 
-        if (!send_all(sock, req_str)) {
+        if (!transport_send(req_str)) {
             close_socket(sock);
             attempt.stale_pool_socket = from_pool;
             attempt.error = "Failed to send HTTP request";
@@ -281,7 +330,7 @@ private:
                 attempt.error = "Response headers exceed maximum allowed size";
                 return attempt;
             }
-            const ssize_t n = ::recv(sock, buf, static_cast<int>(sizeof(buf)), 0);
+            const ssize_t n = transport_recv(buf, sizeof(buf));
             if (n <= 0) {
                 close_socket(sock);
                 attempt.stale_pool_socket = (from_pool && raw.empty());
@@ -361,7 +410,7 @@ private:
             std::size_t consumed = 0;
             auto dec_res = decoder.feed(body_bytes, MAX_BODY_SIZE, consumed);
             while (dec_res == detail::ChunkedDecoder::Result::NeedMore) {
-                const ssize_t n = ::recv(sock, buf, static_cast<int>(sizeof(buf)), 0);
+                const ssize_t n = transport_recv(buf, sizeof(buf));
                 if (n <= 0) {
                     close_socket(sock);
                     attempt.error = "Incomplete chunked response";
@@ -377,7 +426,7 @@ private:
             response.body = std::move(decoder.decoded_body());
         } else if (has_content_length) {
             while (body_bytes.size() < content_length) {
-                const ssize_t n = ::recv(sock, buf, static_cast<int>(sizeof(buf)), 0);
+                const ssize_t n = transport_recv(buf, sizeof(buf));
                 if (n <= 0) {
                     close_socket(sock);
                     attempt.error = "Incomplete response body";
@@ -394,7 +443,7 @@ private:
             server_keep_alive = false;
             framed_ok = false;
             while (true) {
-                const ssize_t n = ::recv(sock, buf, static_cast<int>(sizeof(buf)), 0);
+                const ssize_t n = transport_recv(buf, sizeof(buf));
                 if (n <= 0) break;
                 body_bytes.append(buf, static_cast<std::size_t>(n));
             }
@@ -406,7 +455,11 @@ private:
         }
 
         if (m_options.keep_alive && server_keep_alive && framed_ok) {
+#if defined(HTTPLIB23_ENABLE_TLS)
+            return_pooled_socket(sock, std::move(tls_sess));
+#else
             return_pooled_socket(sock);
+#endif
             attempt.keep_socket_open = true;
         } else {
             close_socket(sock);
@@ -418,13 +471,21 @@ private:
     }
 
 public:
-    explicit Client(std::string host_or_url, const std::uint16_t port = 80)
-        : m_host(std::move(host_or_url)), m_port(port) {
+    explicit Client(std::string host_or_url, const std::uint16_t port = 0)
+        : m_host(std::move(host_or_url)), m_port(port == 0u ? static_cast<std::uint16_t>(80u) : port) {
         string_view host_sv(m_host);
         if (detail::starts_with(host_sv, "http://")) {
             m_host = m_host.substr(7);
         } else if (detail::starts_with(host_sv, "https://")) {
             m_host = m_host.substr(8);
+            m_tls_options.enabled = true;
+            if (port == 0u) m_port = 443u;
+        } else if (detail::starts_with(host_sv, "wss://")) {
+            m_host = m_host.substr(6);
+            m_tls_options.enabled = true;
+            if (port == 0u) m_port = 443u;
+        } else if (detail::starts_with(host_sv, "ws://")) {
+            m_host = m_host.substr(5);
         }
 
         const std::size_t slash_pos = m_host.find('/');
@@ -474,6 +535,8 @@ public:
     }
 
     auto set_options(const ClientOptions& opts) noexcept -> Client& { m_options = opts; return *this; }
+    auto set_tls_options(TlsClientOptions opts) noexcept -> Client& { m_tls_options = std::move(opts); return *this; }
+    COMPAT_NODISCARD auto get_tls_options() const noexcept -> const TlsClientOptions& { return m_tls_options; }
     auto set_connect_timeout(const std::chrono::milliseconds t) noexcept -> Client& { m_options.connect_timeout = t; return *this; }
     auto set_read_timeout(const std::chrono::milliseconds t) noexcept -> Client& { m_options.read_timeout = t; return *this; }
     auto set_write_timeout(const std::chrono::milliseconds t) noexcept -> Client& { m_options.write_timeout = t; return *this; }

@@ -1409,6 +1409,443 @@ void test_streaming_and_middlewares() {
     std::println("  -> SSE, WebSocket (RFC 6455) & Middleware tests passed!");
 }
 
+/// <summary>
+/// Issue #3 & #4 test: Large payload (> 3 MB), zero-copy sendfile static file (> 2 MB + Range),
+/// Connection: close non-truncation, and 32-request HTTP/1.1 pipelining.
+/// 大負載（> 3 MB）、零拷貝 sendfile 靜態檔案（> 2 MB 與 Range）、Connection: close 防截斷與 32 請求 Pipelining 測試。
+/// </summary>
+void test_large_payload_sendfile_and_pipelining() {
+    std::println("[TEST] Running Large Payload, sendfile & Pipelining Tests...");
+
+    const std::string large_body(3u * 1024u * 1024u + 137u, 'A');
+    const std::string file_path = "httplib23_large_sendfile.bin";
+    std::string file_data;
+    file_data.resize(2u * 1024u * 1024u + 513u);
+    for (std::size_t i = 0; i < file_data.size(); ++i) {
+        file_data[i] = static_cast<char>('a' + (i % 26u));
+    }
+    {
+        std::ofstream ofs(file_path, std::ios::binary | std::ios::trunc);
+        assert(ofs.is_open());
+        ofs.write(file_data.data(), static_cast<std::streamsize>(file_data.size()));
+    }
+
+    httplib23::Server server;
+    server.enable_docs(false);
+    server.Get("/large-mem").handle([&large_body](const httplib23::Request&, httplib23::Response& res) {
+        res.set_content(large_body, "application/octet-stream");
+    });
+    server.Get("/large-file").handle([&file_path, &file_data](const httplib23::Request& req, httplib23::Response& res) {
+        const std::uint64_t total = static_cast<std::uint64_t>(file_data.size());
+        const auto range_opt = req.get_header_view("Range");
+        if (range_opt.has_value()) {
+            const auto br = httplib23::detail::parse_byte_range(*range_opt, total);
+            if (br.status == httplib23::detail::ByteRange::Status::Ok) {
+                const std::uint64_t len = br.end - br.start + 1u;
+                res.status = 206;
+                res.set_header("Content-Range", "bytes " + std::to_string(br.start) + "-" + std::to_string(br.end) + "/" + std::to_string(total));
+                res.set_file(file_path, "application/octet-stream", br.start, len, total);
+                return;
+            }
+        }
+        res.set_file(file_path, "application/octet-stream", 0u, total, total);
+    });
+    server.Get("/echo/{id}").handle([](const httplib23::Request& req, httplib23::Response& res) {
+        const auto id_opt = req.get_path_param("id");
+        res.set_content(id_opt.has_value() ? *id_opt : std::string(""), "text/plain");
+    });
+
+    const std::uint16_t port = 18091;
+    assert(server.listen("127.0.0.1", port) == true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    // 1. > 3 MB body with Connection: close (must NOT be truncated)
+    {
+        const std::string resp = raw_http_exchange(port,
+            "GET /large-mem HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        const std::size_t sep = resp.find("\r\n\r\n");
+        assert(sep != std::string::npos);
+        assert(resp.substr(0, sep).find("200 OK") != std::string::npos);
+        const std::string body = resp.substr(sep + 4u);
+        assert(body.size() == large_body.size());
+        assert(body == large_body);
+    }
+
+    // 2. > 2 MB static file via sendfile / TransmitFile with Connection: close
+    {
+        const std::string resp = raw_http_exchange(port,
+            "GET /large-file HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        const std::size_t sep = resp.find("\r\n\r\n");
+        assert(sep != std::string::npos);
+        assert(resp.substr(0, sep).find("200 OK") != std::string::npos);
+        const std::string body = resp.substr(sep + 4u);
+        assert(body.size() == file_data.size());
+        assert(body == file_data);
+    }
+
+    // 3. Large Range request (512 KB slice from middle of > 2 MB file)
+    {
+        const std::uint64_t rstart = 700000u;
+        const std::uint64_t rend = rstart + 512u * 1024u - 1u;
+        const std::string req = "GET /large-file HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=" +
+            std::to_string(rstart) + "-" + std::to_string(rend) + "\r\nConnection: close\r\n\r\n";
+        const std::string resp = raw_http_exchange(port, req);
+        const std::size_t sep = resp.find("\r\n\r\n");
+        assert(sep != std::string::npos);
+        assert(resp.substr(0, sep).find("206 Partial Content") != std::string::npos);
+        const std::string body = resp.substr(sep + 4u);
+        assert(body.size() == static_cast<std::size_t>(rend - rstart + 1u));
+        assert(body == file_data.substr(static_cast<std::size_t>(rstart), body.size()));
+    }
+
+    // 4. 32 back-to-back pipelined requests on a single socket
+    {
+        std::string batch;
+        for (std::int32_t i = 0; i < 32; ++i) {
+            batch += "GET /echo/" + std::to_string(i) + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: " +
+                (i == 31 ? "close" : "keep-alive") + "\r\n\r\n";
+        }
+        const std::string raw = raw_http_exchange(port, batch);
+        std::size_t pos = 0;
+        for (std::int32_t i = 0; i < 32; ++i) {
+            const std::size_t sep = raw.find("\r\n\r\n", pos);
+            assert(sep != std::string::npos);
+            const std::string expected = std::to_string(i);
+            const std::size_t body_start = sep + 4u;
+            assert(body_start + expected.size() <= raw.size());
+            assert(raw.substr(body_start, expected.size()) == expected);
+            pos = body_start + expected.size();
+        }
+    }
+
+    server.stop();
+    std::remove(file_path.c_str());
+    std::println("  -> Large Payload, sendfile & Pipelining tests passed!");
+}
+
+/// <summary>
+/// Issue #7 test: Shared-nothing per-core Multi-Reactor with SO_REUSEPORT,
+/// concurrent Keep-Alive, SSE streaming, and graceful shutdown.
+/// 無共享每核心 Multi-Reactor（SO_REUSEPORT）併發長連線、SSE 串流與優雅關閉測試。
+/// </summary>
+void test_multi_reactor() {
+    std::println("[TEST] Running Multi-Reactor (SO_REUSEPORT) Tests...");
+
+    httplib23::Server server;
+    server.enable_docs(false);
+    server.set_reactor_threads(4u);
+
+    server.Get("/ping").handle([](const httplib23::Request&, httplib23::Response& res) {
+        res.set_content("pong", "text/plain");
+    });
+    server.Sse("/events", [](const httplib23::Request&, httplib23::SseWriter& sse) {
+        sse.send_event("mr-1", "msg", "1");
+        sse.send_event("mr-2", "msg", "2");
+    });
+    server.Get("/slow").handle([](const httplib23::Request&, httplib23::Response& res) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        res.set_content("mr-drained", "text/plain");
+    });
+
+    static constexpr std::uint16_t port = 18092;
+    assert(server.listen("127.0.0.1", port) == true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    // Concurrent Keep-Alive requests across 4 reactors
+    std::atomic<std::int32_t> ok_count{0};
+    std::vector<std::thread> workers;
+    for (std::int32_t t = 0; t < 16; ++t) {
+        workers.emplace_back([&ok_count]() {
+            httplib23::Client client("127.0.0.1", port);
+            for (std::int32_t i = 0; i < 15; ++i) {
+                const auto res = client.Get("/ping");
+                if (res.has_value() && res->status == 200 && res->body == "pong") {
+                    ok_count.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& th : workers) th.join();
+    assert(ok_count.load(std::memory_order_relaxed) == 240);
+
+    // Cross-thread SSE event delivery onto pinned reactor
+    {
+        httplib23::Client client("127.0.0.1", port);
+        const auto sse_res = client.Get("/events");
+        assert(sse_res.has_value() && sse_res->status == 200);
+        assert(sse_res->body.find("data: mr-1\n\n") != std::string::npos);
+        assert(sse_res->body.find("data: mr-2\n\n") != std::string::npos);
+    }
+
+    // Graceful drain with in-flight request across multi-reactor
+    std::string slow_resp;
+    std::thread slow_th([&slow_resp]() {
+        slow_resp = raw_http_exchange(port,
+            "GET /slow HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    server.stop(std::chrono::milliseconds(2000));
+    slow_th.join();
+    assert(slow_resp.find("200 OK") != std::string::npos);
+    assert(slow_resp.find("mr-drained") != std::string::npos);
+
+    std::println("  -> Multi-Reactor (SO_REUSEPORT) tests passed!");
+}
+
+/// <summary>
+/// Issue #5 test: Accept-Encoding q-value negotiation, Content-Type allowlist,
+/// and optional gzip/zstd compression round-trip verification.
+/// Accept-Encoding q-value 協商、Content-Type 白名單與可選 gzip/zstd 壓縮往返測試。
+/// </summary>
+void test_compression_middleware() {
+    std::println("[TEST] Running Compression Middleware Tests...");
+
+    // 1. Always verify RFC 7231 negotiation & MIME allowlist (even in zero-dep builds)
+    assert(httplib23::detail::negotiate_encoding("gzip, deflate", true, true) == "gzip");
+    assert(httplib23::detail::negotiate_encoding("gzip, zstd", true, true) == "zstd");
+    assert(httplib23::detail::negotiate_encoding("zstd;q=0.5, gzip;q=0.9", true, true) == "gzip");
+    assert(httplib23::detail::negotiate_encoding("zstd;q=0, gzip;q=0.8", true, true) == "gzip");
+    assert(httplib23::detail::negotiate_encoding("gzip;q=0, zstd;q=0", true, true).empty());
+    assert(httplib23::detail::negotiate_encoding("br", true, true).empty());
+    assert(httplib23::detail::negotiate_encoding("*", true, true) == "zstd");
+    assert(httplib23::detail::negotiate_encoding("*", false, true) == "gzip");
+
+    httplib23::CompressionOptions opts;
+    opts.min_size = 64u;
+    assert(httplib23::detail::is_compressible_content_type("application/json; charset=utf-8", opts.content_type_allowlist) == true);
+    assert(httplib23::detail::is_compressible_content_type("text/plain", opts.content_type_allowlist) == true);
+    assert(httplib23::detail::is_compressible_content_type("text/event-stream", opts.content_type_allowlist) == false);
+    assert(httplib23::detail::is_compressible_content_type("image/png", opts.content_type_allowlist) == false);
+    assert(httplib23::detail::is_compressible_content_type("application/gzip", opts.content_type_allowlist) == false);
+
+#if defined(HTTPLIB23_ENABLE_ZLIB) || defined(HTTPLIB23_ENABLE_ZSTD)
+    const std::string big_text = [&]() {
+        std::string s;
+        for (std::int32_t i = 0; i < 200; ++i) s += "httplib23 compression payload line!\n";
+        return s;
+    }();
+    const std::string png_fake(2048u, 'P');
+
+    httplib23::Server server;
+    server.enable_docs(false);
+    server.enable_compression(opts);
+    server.Get("/text").handle([&big_text](const httplib23::Request&, httplib23::Response& res) {
+        res.set_content(big_text, "text/plain; charset=utf-8");
+    });
+    server.Get("/tiny").handle([](const httplib23::Request&, httplib23::Response& res) {
+        res.set_content("small", "text/plain");
+    });
+    server.Get("/img").handle([&png_fake](const httplib23::Request&, httplib23::Response& res) {
+        res.set_content(png_fake, "image/png");
+    });
+    server.Sse("/sse", [](const httplib23::Request&, httplib23::SseWriter& sse) {
+        sse.send_event("hello", "msg", "1");
+    });
+
+    const std::uint16_t port = 18093;
+    assert(server.listen("127.0.0.1", port) == true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    httplib23::Client client("127.0.0.1", port);
+
+#if defined(HTTPLIB23_ENABLE_ZLIB)
+    {
+        httplib23::HeaderMap h;
+        h["Accept-Encoding"] = "gzip";
+        const auto res = client.Get("/text", h);
+        assert(res.has_value() && res->status == 200);
+        const auto ce = res->get_header("Content-Encoding");
+        assert(ce.has_value() && *ce == "gzip");
+        const auto vary = res->get_header("Vary");
+        assert(vary.has_value() && vary->find("Accept-Encoding") != std::string::npos);
+        assert(res->body.size() < big_text.size());
+        const auto decomp = httplib23::detail::decompress_gzip(res->body);
+        assert(decomp.has_value() && *decomp == big_text);
+
+        // Skip below threshold
+        const auto rt = client.Get("/tiny", h);
+        assert(rt.has_value() && !rt->get_header("Content-Encoding").has_value() && rt->body == "small");
+
+        // Skip image/png
+        const auto ri = client.Get("/img", h);
+        assert(ri.has_value() && !ri->get_header("Content-Encoding").has_value() && ri->body == png_fake);
+
+        // Skip SSE streaming
+        const auto rs = client.Get("/sse", h);
+        assert(rs.has_value() && !rs->get_header("Content-Encoding").has_value());
+
+        // Respect q=0
+        httplib23::HeaderMap h0;
+        h0["Accept-Encoding"] = "gzip;q=0";
+        const auto r0 = client.Get("/text", h0);
+        assert(r0.has_value() && !r0->get_header("Content-Encoding").has_value() && r0->body == big_text);
+    }
+#endif
+
+#if defined(HTTPLIB23_ENABLE_ZSTD)
+    {
+        httplib23::HeaderMap h;
+        h["Accept-Encoding"] = "gzip, zstd";
+        const auto res = client.Get("/text", h);
+        assert(res.has_value() && res->status == 200);
+        const auto ce = res->get_header("Content-Encoding");
+        assert(ce.has_value() && *ce == "zstd");
+        assert(res->body.size() < big_text.size());
+        const auto decomp = httplib23::detail::decompress_zstd(res->body);
+        assert(decomp.has_value() && *decomp == big_text);
+    }
+#endif
+
+    server.stop();
+#endif
+
+    std::println("  -> Compression Middleware tests passed!");
+}
+
+/// <summary>
+/// Issue #2 test: Optional TLS transport (Windows Schannel / POSIX OpenSSL) covering
+/// HTTPS GET/POST, Keep-Alive pool reuse, HTTPS SSE, wss:// WebSocket, and verify_peer rejection.
+/// 可選 TLS 傳輸層測試（Windows Schannel / POSIX OpenSSL）：HTTPS GET/POST、Keep-Alive 連線池重用、
+/// HTTPS SSE 串流、wss:// WebSocket 雙向通訊與憑證驗證拒絕測試。
+/// </summary>
+void test_tls_https_sse_wss() {
+#if defined(HTTPLIB23_ENABLE_TLS)
+    std::println("[TEST] Running TLS (HTTPS / Keep-Alive / SSE / wss://) Tests...");
+
+    httplib23::Server server;
+    server.enable_docs(false);
+    server.Get("/hello").handle([](const httplib23::Request&, httplib23::Response& res) {
+        res.set_content("hello-tls", "text/plain");
+    });
+    server.Post("/echo").handle([](const httplib23::Request& req, httplib23::Response& res) {
+        res.set_content(req.body, "text/plain");
+    });
+    server.Sse("/events", [](const httplib23::Request&, httplib23::SseWriter& sse) {
+        sse.send_event("tls-ev-1", "msg", "1");
+        sse.send_event("tls-ev-2", "msg", "2");
+    });
+    httplib23::WebSocketCallbacks wscb;
+    wscb.on_message = [](httplib23::WebSocketSession& ws, httplib23::string_view msg, bool is_bin) {
+        if (is_bin) ws.send_binary(msg);
+        else ws.send_text(msg);
+    };
+    server.Ws("/ws", wscb);
+
+    httplib23::TlsServerOptions tls_srv;
+    tls_srv.enabled = true;
+    tls_srv.generate_self_signed_for_test = true;
+
+    const std::uint16_t port = 18094;
+    assert(server.listen_tls("127.0.0.1", port, tls_srv) == true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    // 1. Security negative test: verify_peer=true MUST reject untrusted self-signed cert
+    {
+        httplib23::Client strict_client("https://127.0.0.1:" + std::to_string(port));
+        strict_client.set_max_retries(0);
+        const auto bad = strict_client.Get("/hello");
+        assert(!bad.has_value());
+    }
+
+    // 2. HTTPS GET, POST & Keep-Alive connection reuse
+    {
+        httplib23::Client client("https://127.0.0.1:" + std::to_string(port));
+        httplib23::TlsClientOptions co;
+        co.enabled = true;
+        co.verify_peer = false;
+        client.set_tls_options(co);
+
+        for (std::int32_t i = 0; i < 4; ++i) {
+            const auto r = client.Get("/hello");
+            assert(r.has_value() && r->status == 200 && r->body == "hello-tls");
+        }
+        assert(client.reused_connection_count() >= 3u);
+
+        const auto rp = client.Post("/echo", "secure-payload-123", "text/plain");
+        assert(rp.has_value() && rp->status == 200 && rp->body == "secure-payload-123");
+
+        // 3. HTTPS SSE streaming
+        const auto rs = client.Get("/events");
+        assert(rs.has_value() && rs->status == 200);
+        assert(rs->body.find("data: tls-ev-1\n\n") != std::string::npos);
+        assert(rs->body.find("data: tls-ev-2\n\n") != std::string::npos);
+    }
+
+    // 4. wss:// WebSocket echo + binary + ping/pong + close over TLS
+    {
+        const socket_t sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        assert(sock != invalid_socket);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        assert(::connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != socket_error_val);
+
+        httplib23::TlsClientOptions co;
+        co.enabled = true;
+        co.verify_peer = false;
+        httplib23::detail::TlsClientSession tls;
+        assert(tls.handshake(sock, "localhost", co) == true);
+
+        const std::string hs =
+            "GET /ws HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n";
+        assert(tls.send_all(sock, hs) == true);
+
+        std::string hs_buf;
+        char tmp[2048]{};
+        while (hs_buf.find("\r\n\r\n") == std::string::npos) {
+            const ssize_t n = tls.recv_some(sock, tmp, sizeof(tmp));
+            assert(n > 0);
+            hs_buf.append(tmp, static_cast<std::size_t>(n));
+        }
+        assert(hs_buf.find("101 Switching Protocols") != std::string::npos);
+
+        httplib23::WsFrameDecoder dec;
+        const std::size_t sep = hs_buf.find("\r\n\r\n");
+        if (sep + 4u < hs_buf.size()) dec.append(httplib23::string_view(hs_buf).substr(sep + 4u));
+
+        auto read_ws = [&](httplib23::WsFrame& frame) {
+            while (true) {
+                const auto dr = dec.next_frame(frame, 65536u);
+                if (dr == httplib23::WsFrameDecoder::Result::FrameReady) return;
+                assert(dr == httplib23::WsFrameDecoder::Result::NeedMore);
+                const ssize_t n = tls.recv_some(sock, tmp, sizeof(tmp));
+                assert(n > 0);
+                dec.append(httplib23::string_view(tmp, static_cast<std::size_t>(n)));
+            }
+        };
+
+        assert(tls.send_all(sock, encode_masked_ws_frame(httplib23::WsOpcode::Text, "hello wss")) == true);
+        httplib23::WsFrame f;
+        read_ws(f);
+        assert(f.opcode == httplib23::WsOpcode::Text && f.payload == "hello wss");
+
+        const std::string bin("\x01\x02\xFE\xFF", 4);
+        assert(tls.send_all(sock, encode_masked_ws_frame(httplib23::WsOpcode::Binary, bin)) == true);
+        read_ws(f);
+        assert(f.opcode == httplib23::WsOpcode::Binary && f.payload == bin);
+
+        assert(tls.send_all(sock, encode_masked_ws_frame(httplib23::WsOpcode::Ping, "p")) == true);
+        read_ws(f);
+        assert(f.opcode == httplib23::WsOpcode::Pong && f.payload == "p");
+
+        assert(tls.send_all(sock, encode_masked_ws_frame(httplib23::WsOpcode::Close, std::string("\x03\xE8", 2))) == true);
+        read_ws(f);
+        assert(f.opcode == httplib23::WsOpcode::Close);
+
+        tls.close();
+        close_socket(sock);
+    }
+
+    server.stop();
+    std::println("  -> TLS (HTTPS / Keep-Alive / SSE / wss://) tests passed!");
+#endif
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::cout << std::unitbuf;
@@ -1429,6 +1866,10 @@ int main() {
     test_http11_semantics();
     test_client_pool_and_ipv6();
     test_streaming_and_middlewares();
+    test_large_payload_sendfile_and_pipelining();
+    test_multi_reactor();
+    test_compression_middleware();
+    test_tls_https_sse_wss();
 
     std::println("\n[ALL TESTS PASSED SUCCESSFULLY!]\n");
 

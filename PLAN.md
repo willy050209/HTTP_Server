@@ -102,8 +102,16 @@
 
 ### [x] Phase 14: 歷史 Log 審計、真實架構校準與 API 文件全面更新
 - [x] 14.1 審計歷史 30+ 筆 Git Commit 與 2,900+ 行原始碼真實架構
-- [x] 14.2 全面更新 `docs/architecture.md`、`docs/server_api.md`、`docs/client_api.md`、`docs/openapi_scalar.md`、`docs/getting_started.md`、`README.md` 與 `PLAN.md`
+- [x] 14.2 全面更新 `docs/architecture.md`、`docs/server_api.md`、`docs/client_api.md`、`docs/getting_started.md`、`README.md` 與 `PLAN.md`
 - [x] 14.3 通過 C++23、C++20、C++17、C++14/11 全標準自動化測試驗證
+
+### [x] Phase 15: v2.1 Linux I/O 引擎、壓縮中介層、雙後端 TLS 與跨平台實測（Issues #2–#7）
+- [x] 15.1 Issue #3：POSIX 非阻塞 `writev` 寫入佇列、`EPOLLOUT`/`EVFILT_WRITE`、`eventfd`/`EVFILT_USER` 與 `close_after` 防截斷
+- [x] 15.2 Issue #7：Shared-Nothing 每核心 `PosixReactor` 與 `SO_REUSEPORT`（含 `port == 0` round-robin 回退）
+- [x] 15.3 Issue #6：零相依 Linux `IoUringProactor`（multishot accept、Tier 1 `IORING_REGISTER_PBUF_RING`、`IORING_ENTER_GETEVENTS`）
+- [x] 15.4 Issue #5：可選式 gzip/zstd 壓縮中介層（`Server::UseAfter`、`enable_compression`、RFC 7231 q-value 協商）
+- [x] 15.5 Issue #2：可選式雙後端 TLS 傳輸層（Windows Schannel / POSIX OpenSSL，HTTPS/Keep-Alive/SSE/`wss://`）
+- [x] 15.6 Issue #4：POSIX 零拷貝 `sendfile()`、WSL2/Pi 5 基準測試、Sanitizers、libFuzzer、CMake/CI 擴充與文件更新
 
 ### [x] Phase 15: v2 路線圖（P0–P3 Windows／跨平台實作與生態系建設）
 - [x] 15.1 建立 Linux 專屬與選配功能 GitHub Issues（`#2`–`#7`），建立新分支與 PR `#8`

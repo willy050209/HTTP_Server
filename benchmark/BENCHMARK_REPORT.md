@@ -100,3 +100,34 @@ ASP.NET Core (.NET 10)   [■■■■■■■■■■■■■■■■] 80.8
 1. **跨標準全覆蓋**：完美支援 **C++23、C++20、C++17、C++14/11**，在所有標準下皆通過 100% 單元測試與高併發整合測試。
 2. **極致性能統治力**：全標準均達成 **100k+ RPS**，在 C++23 下更突破 **115k RPS**，延遲維持次毫秒級（p50 < 0.4 ms, p99 < 1.0 ms）。
 3. **超高資源密度**：全標準滿載僅需 **10.5 MB RAM**，非常適合高密度微服務、邊緣運算與極致效能關鍵型任務。
+
+---
+
+## 5. v2.1 Linux 跨平台實測：`epoll` vs `SO_REUSEPORT` vs `io_uring` Proactor 與零拷貝 `sendfile`
+
+以下數據皆由 `benchmark/runner/bench_extended.cpp`（`-O3`）實際執行量測，涵蓋 **x86_64 WSL2 Ubuntu（Kernel 6.6.87）** 與 **ARM64 Raspberry Pi 5（Cortex-A76 4 核，Kernel 6.18.65）**。
+
+### 5.1 WSL2 Ubuntu（x86_64，Kernel 6.6.87，1,000 併發長連線）
+
+| 引擎 / 配置 | 1,000 Keep-Alive (RPS) | p50 延遲 | p99 延遲 | 64 KB 負載 | 1 MB 記憶體 | 1 MB `sendfile` (tmpfs) | Pipelining (16×4) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`epoll`（1 reactor）** | 62,349 | 0.074 ms | 0.708 ms | 1,045.3 MB/s | 5,150.4 MB/s | 278.6 MB/s (9p) | 198,773 RPS |
+| **`epoll SO_REUSEPORT`（4 reactors）** | **168,723** | **0.037 ms** | **0.166 ms** | 1,316.7 MB/s | 5,653.1 MB/s | **6,937.7 MB/s** | **385,236 RPS** |
+| **`io_uring` Proactor（1 reactor）** | 75,432 | 0.099 ms | 0.239 ms | 1,273.7 MB/s | **5,674.9 MB/s** | 308.2 MB/s (9p) | 98,109 RPS |
+| **`io_uring` Proactor（4 reactors）** | 100,404–146,629 | 0.042–0.050 ms | 0.176–0.360 ms | **1,472.2 MB/s** | 5,591.5 MB/s | **6,696.1 MB/s** | 139,313 RPS |
+
+> 註：WSL2 的 `278.6 / 308.2 MB/s` 為 `/mnt/d/`（9p drvfs 掛載）檔案系統上限；改於 `/tmp`（原生 `tmpfs`）量測後，`sendfile` 吞吐量直衝 **6.94 GB/s**（`epoll`）與 **6.70 GB/s**（`io_uring`），超越記憶體 `writev`（5.65 GB/s）達 +22%。
+
+### 5.2 Raspberry Pi 5（aarch64 4 核 Cortex-A76，Kernel 6.18.65，400 併發長連線）
+
+| 引擎 / 配置 | 400 Keep-Alive (RPS) | p50 延遲 | p99 延遲 | 64 KB 負載 | 1 MB 記憶體 | 1 MB `sendfile` | Pipelining (16×4) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`epoll`（1 reactor）** | 75,771 | 0.091 ms | 0.176 ms | 1,139.6 MB/s | 1,513.8 MB/s | 4,341.0 MB/s | 153,518 RPS |
+| **`epoll SO_REUSEPORT`（4 reactors）** | **181,726** | **0.023 ms** | 0.218 ms | **1,860.2 MB/s** | 1,693.2 MB/s | **4,429.9 MB/s** | **294,547 RPS** |
+| **`io_uring` Proactor（1 reactor）** | 108,386 | 0.070 ms | **0.089 ms** | 1,623.3 MB/s | **1,876.9 MB/s** | 3,962.2 MB/s | 166,958 RPS |
+| **`io_uring` Proactor（4 reactors）** | 167,740 | 0.034 ms | 0.203 ms | 1,811.3 MB/s | 1,774.0 MB/s | 4,411.3 MB/s | 274,669 RPS |
+
+### 5.3 核心架構評測洞察
+1. **單核心：`io_uring` Proactor 全面領先**：啟用 Tier 1 `IORING_REGISTER_PBUF_RING` 與 multishot accept 後，單核吞吐量在 WSL2 x86_64 領先 `epoll` **+21%**（75.4k vs 62.3k RPS），在 Raspberry Pi 5 ARM64 更領先 **+43%**（108.4k vs 75.8k RPS），並將 p99 延遲壓低 2x～3x。
+2. **多核心：`SO_REUSEPORT` Shared-Nothing 接近線性擴展**：4 個獨立無鎖 Reactor 讓 Keep-Alive 吞吐在 WSL2 提升 **2.69x**（168.7k RPS）、在 Pi 5 提升 **2.40x**（181.7k RPS），Pipelining 亦分別衝上 **385k / 295k RPS**。
+3. **零拷貝 `sendfile()` 壓倒性優勢**：在 ARM64 記憶體頻寬受限環境下，1 MB 靜態檔 `sendfile`（**4,430 MB/s**）為傳統記憶體 `writev`（1,693 MB/s）的 **2.62x**。

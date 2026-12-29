@@ -126,10 +126,18 @@ int main() {
   g++ -std=c++23 -O2 -pthread main.cpp -Iinclude -o server
   ./server
   ```
-- **高效能 io_uring 引擎 (需 Linux Kernel 5.1+)**:
+- **高效能 io_uring Proactor 引擎 (需 Linux Kernel 5.1+ / 建議 5.19+ 啟用 PBufRing)**:
   ```bash
   g++ -std=c++23 -O2 -pthread -DHTTPLIB23_USE_IO_URING=1 main.cpp -Iinclude -o server_uring
   ./server_uring
+  ```
+- **啟用選配 TLS (OpenSSL) 與 gzip/zstd 壓縮**:
+  ```bash
+  g++ -std=c++23 -O2 -pthread -DHTTPLIB23_ENABLE_TLS=1 -DHTTPLIB23_ENABLE_ZLIB=1 -DHTTPLIB23_ENABLE_ZSTD=1 main.cpp -Iinclude -lssl -lcrypto -lz -lzstd -o server_tls
+  ```
+  Windows MSVC 原生 Schannel TLS：
+  ```cmd
+  cl.exe /std:c++latest /W4 /WX /EHsc /utf-8 /DHTTPLIB23_ENABLE_TLS=1 /Iinclude main.cpp ws2_32.lib secur32.lib crypt32.lib advapi32.lib /Fe:server_tls.exe
   ```
 - **向下相容 C++17 / C++11 模式**:
   ```bash
