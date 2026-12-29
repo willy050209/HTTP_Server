@@ -87,6 +87,8 @@
     #elif defined(__linux__)
         #define HTTPLIB23_PLATFORM_LINUX
         #include <sys/epoll.h>
+        #include <sys/eventfd.h>
+        #include <sys/sendfile.h>
         #include <poll.h>
         #if __has_include(<linux/io_uring.h>)
             #include <linux/io_uring.h>
@@ -3148,8 +3150,10 @@ COMPAT_NODISCARD inline auto make_static_files_middleware(StaticFilesOptions opt
 // filepath: src/detail/multiplexer.hpp
 /**
  * @file multiplexer.hpp
- * @brief Cross-platform I/O multiplexer abstractions (epoll, io_uring, kqueue) and DocOptions.
- *        跨平台 I/O 多路復用引擎抽象（epoll、io_uring、kqueue）與 DocOptions 設定。
+ * @brief Cross-platform I/O multiplexer abstractions (epoll, io_uring, kqueue) with write-readiness
+ *        toggling, cross-thread wakeup (eventfd / EVFILT_USER), and DocOptions configuration.
+ *        跨平台 I/O 多路復用引擎抽象（epoll、io_uring、kqueue），支援寫入就緒通知、
+ *        跨執行緒喚醒機制（eventfd / EVFILT_USER）與 DocOptions 文件設定。
  */
 
 
@@ -3161,49 +3165,113 @@ namespace httplib23 {
 
 namespace detail {
 
+/// <summary>
+/// Abstract cross-platform readiness-based I/O multiplexer interface.
+/// 跨平台就緒通知式 I/O 多路復用引擎抽象介面。
+/// </summary>
 class IOMultiplexer {
 public:
+    using EventCallback = std::function<void(socket_t sock, bool is_read, bool is_write, bool is_error)>;
+
     virtual ~IOMultiplexer() = default;
-    virtual bool add_socket(socket_t sock) = 0;
-    virtual bool remove_socket(socket_t sock) = 0;
-    virtual void poll_events(int timeout_ms, std::function<void(socket_t sock, bool is_read, bool is_write)> callback) = 0;
+    COMPAT_NODISCARD virtual auto add_socket(socket_t sock) -> bool = 0;
+    virtual auto remove_socket(socket_t sock) -> bool = 0;
+    virtual auto set_write_interest(socket_t sock, bool enable) -> bool = 0;
+    virtual auto wake() noexcept -> void = 0;
+    virtual auto poll_events(std::int32_t timeout_ms, EventCallback callback) -> void = 0;
 };
 
 #if defined(HTTPLIB23_PLATFORM_LINUX)
-class EpollMultiplexer : public IOMultiplexer {
+/// <summary>
+/// Linux epoll multiplexer using level-triggered EPOLLIN, on-demand EPOLLOUT, and eventfd wakeup.
+/// 採用水平觸發 EPOLLIN、按需 EPOLLOUT 與 eventfd 喚醒之 Linux epoll 多路復用器。
+/// </summary>
+class EpollMultiplexer final : public IOMultiplexer {
 private:
-    int epoll_fd = -1;
+    int m_epoll_fd{-1};
+    int m_wake_fd{-1};
 
 public:
-    EpollMultiplexer() {
-        epoll_fd = ::epoll_create1(0);
-    }
-    ~EpollMultiplexer() override {
-        if (epoll_fd != -1) {
-            ::close(epoll_fd);
+    EpollMultiplexer() noexcept {
+        m_epoll_fd = ::epoll_create1(EPOLL_CLOEXEC);
+        if (m_epoll_fd != -1) {
+            m_wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+            if (m_wake_fd != -1) {
+                epoll_event ev{};
+                ev.events = EPOLLIN;
+                ev.data.fd = m_wake_fd;
+                if (::epoll_ctl(m_epoll_fd, EPOLL_CTL_ADD, m_wake_fd, &ev) != 0) {
+                    ::close(m_wake_fd);
+                    m_wake_fd = -1;
+                }
+            }
         }
     }
 
-    bool add_socket(socket_t sock) override {
+    ~EpollMultiplexer() override {
+        if (m_wake_fd != -1) {
+            ::close(m_wake_fd);
+            m_wake_fd = -1;
+        }
+        if (m_epoll_fd != -1) {
+            ::close(m_epoll_fd);
+            m_epoll_fd = -1;
+        }
+    }
+
+    EpollMultiplexer(const EpollMultiplexer&) = delete;
+    auto operator=(const EpollMultiplexer&) -> EpollMultiplexer& = delete;
+
+    COMPAT_NODISCARD auto is_valid() const noexcept -> bool {
+        return m_epoll_fd != -1;
+    }
+
+    COMPAT_NODISCARD auto add_socket(const socket_t sock) -> bool override {
+        if (m_epoll_fd == -1 || sock == invalid_socket) return false;
         epoll_event ev{};
-        ev.events = EPOLLIN; // Level-Triggered for 100% reliable read notification
+        ev.events = EPOLLIN | EPOLLRDHUP;
         ev.data.fd = sock;
-        return ::epoll_ctl(epoll_fd, EPOLL_CTL_ADD, sock, &ev) == 0;
+        return ::epoll_ctl(m_epoll_fd, EPOLL_CTL_ADD, sock, &ev) == 0;
     }
 
-    bool remove_socket(socket_t sock) override {
-        return ::epoll_ctl(epoll_fd, EPOLL_CTL_DEL, sock, nullptr) == 0;
+    auto remove_socket(const socket_t sock) -> bool override {
+        if (m_epoll_fd == -1 || sock == invalid_socket) return false;
+        return ::epoll_ctl(m_epoll_fd, EPOLL_CTL_DEL, sock, nullptr) == 0;
     }
 
-    void poll_events(int timeout_ms, std::function<void(socket_t sock, bool is_read, bool is_write)> callback) override {
-        constexpr int MAX_EVENTS = 64;
-        epoll_event events[MAX_EVENTS];
-        const int nfds = ::epoll_wait(epoll_fd, events, MAX_EVENTS, timeout_ms);
+    auto set_write_interest(const socket_t sock, const bool enable) -> bool override {
+        if (m_epoll_fd == -1 || sock == invalid_socket) return false;
+        epoll_event ev{};
+        ev.events = EPOLLIN | EPOLLRDHUP | (enable ? EPOLLOUT : 0u);
+        ev.data.fd = sock;
+        return ::epoll_ctl(m_epoll_fd, EPOLL_CTL_MOD, sock, &ev) == 0;
+    }
+
+    auto wake() noexcept -> void override {
+        if (m_wake_fd == -1) return;
+        const std::uint64_t one = 1ULL;
+        const ssize_t rc = ::write(m_wake_fd, &one, sizeof(one));
+        (void)rc;
+    }
+
+    auto poll_events(const std::int32_t timeout_ms, EventCallback callback) -> void override {
+        if (m_epoll_fd == -1) return;
+        constexpr std::int32_t MAX_EVENTS = 128;
+        epoll_event events[MAX_EVENTS]{};
+        const int nfds = ::epoll_wait(m_epoll_fd, events, MAX_EVENTS, timeout_ms);
         for (int i = 0; i < nfds; ++i) {
             const socket_t sock = events[i].data.fd;
-            const bool is_read = (events[i].events & EPOLLIN) != 0;
-            const bool is_write = (events[i].events & EPOLLOUT) != 0;
-            callback(sock, is_read, is_write);
+            if (sock == m_wake_fd) {
+                std::uint64_t drained = 0ULL;
+                while (::read(m_wake_fd, &drained, sizeof(drained)) > 0) {
+                }
+                continue;
+            }
+            const std::uint32_t ev_mask = events[i].events;
+            const bool is_read = (ev_mask & EPOLLIN) != 0u;
+            const bool is_write = (ev_mask & EPOLLOUT) != 0u;
+            const bool is_error = (ev_mask & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) != 0u;
+            callback(sock, is_read, is_write, is_error);
         }
     }
 };
@@ -3212,27 +3280,27 @@ public:
 
 class IoUringMultiplexer : public IOMultiplexer {
 private:
-    int m_ring_fd = -1;
-    struct io_uring_sqe* m_sqes = nullptr;
-    struct io_uring_cqe* m_cqes = nullptr;
-    uint32_t* m_sq_khead = nullptr;
-    uint32_t* m_sq_ktail = nullptr;
-    uint32_t* m_sq_flags = nullptr;
-    uint32_t* m_sq_array = nullptr;
-    uint32_t* m_cq_khead = nullptr;
-    uint32_t* m_cq_ktail = nullptr;
-    size_t m_sq_size = 0;
-    size_t m_cq_size = 0;
-    size_t m_sqes_size = 0;
-    void* m_sq_ptr = nullptr;
-    void* m_cq_ptr = nullptr;
-    uint32_t m_sq_mask = 0;
-    uint32_t m_cq_mask = 0;
-    std::mutex m_mutex;
-    std::unordered_set<socket_t> m_active_sockets;
-    std::unique_ptr<EpollMultiplexer> m_fallback_epoll;
+    int m_ring_fd{-1};
+    struct io_uring_sqe* m_sqes{nullptr};
+    struct io_uring_cqe* m_cqes{nullptr};
+    std::uint32_t* m_sq_khead{nullptr};
+    std::uint32_t* m_sq_ktail{nullptr};
+    std::uint32_t* m_sq_flags{nullptr};
+    std::uint32_t* m_sq_array{nullptr};
+    std::uint32_t* m_cq_khead{nullptr};
+    std::uint32_t* m_cq_ktail{nullptr};
+    std::size_t m_sq_size{0};
+    std::size_t m_cq_size{0};
+    std::size_t m_sqes_size{0};
+    void* m_sq_ptr{nullptr};
+    void* m_cq_ptr{nullptr};
+    std::uint32_t m_sq_mask{0};
+    std::uint32_t m_cq_mask{0};
+    std::mutex m_mutex{};
+    std::unordered_map<socket_t, bool> m_active_sockets{};
+    std::unique_ptr<EpollMultiplexer> m_fallback_epoll{};
 
-    static int io_uring_setup_syscall(unsigned entries, struct io_uring_params *p) {
+    static auto io_uring_setup_syscall(const unsigned entries, struct io_uring_params* p) noexcept -> int {
 #if defined(__NR_io_uring_setup)
         return static_cast<int>(::syscall(__NR_io_uring_setup, entries, p));
 #else
@@ -3240,12 +3308,31 @@ private:
 #endif
     }
 
-    static int io_uring_enter_syscall(int fd, unsigned to_submit, unsigned min_complete, unsigned flags, sigset_t *sig) {
+    static auto io_uring_enter_syscall(const int fd, const unsigned to_submit, const unsigned min_complete, const unsigned flags, sigset_t* sig) noexcept -> int {
 #if defined(__NR_io_uring_enter)
         return static_cast<int>(::syscall(__NR_io_uring_enter, fd, to_submit, min_complete, flags, sig));
 #else
         (void)fd; (void)to_submit; (void)min_complete; (void)flags; (void)sig; return -1;
 #endif
+    }
+
+    auto submit_poll_add_locked(const socket_t sock, const bool want_write) noexcept -> void {
+        if (m_ring_fd < 0) return;
+        std::uint32_t tail = *m_sq_ktail;
+        const std::uint32_t index = tail & m_sq_mask;
+        struct io_uring_sqe* sqe = &m_sqes[index];
+        std::memset(sqe, 0, sizeof(*sqe));
+        sqe->opcode = IORING_OP_POLL_ADD;
+        sqe->fd = sock;
+        sqe->poll_events = static_cast<std::uint32_t>(POLLIN | (want_write ? POLLOUT : 0));
+        sqe->user_data = static_cast<std::uint64_t>(sock);
+
+        m_sq_array[index] = index;
+        ++tail;
+        std::atomic_thread_fence(std::memory_order_release);
+        *m_sq_ktail = tail;
+
+        (void)io_uring_enter_syscall(m_ring_fd, 1, 0, 0, nullptr);
     }
 
 public:
@@ -3264,29 +3351,29 @@ public:
         m_sq_size = p.sq_off.array + p.sq_entries * sizeof(__u32);
         m_cq_size = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
 
-        m_sq_ptr = ::mmap(0, m_sq_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, m_ring_fd, IORING_OFF_SQ_RING);
-        m_cq_ptr = ::mmap(0, m_cq_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, m_ring_fd, IORING_OFF_CQ_RING);
+        m_sq_ptr = ::mmap(nullptr, m_sq_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, m_ring_fd, IORING_OFF_SQ_RING);
+        m_cq_ptr = ::mmap(nullptr, m_cq_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, m_ring_fd, IORING_OFF_CQ_RING);
 
         if (m_sq_ptr == MAP_FAILED || m_cq_ptr == MAP_FAILED) {
             m_fallback_epoll = std::make_unique<EpollMultiplexer>();
             return;
         }
 
-        m_sq_khead = reinterpret_cast<uint32_t*>(static_cast<char*>(m_sq_ptr) + p.sq_off.head);
-        m_sq_ktail = reinterpret_cast<uint32_t*>(static_cast<char*>(m_sq_ptr) + p.sq_off.tail);
-        m_sq_flags = reinterpret_cast<uint32_t*>(static_cast<char*>(m_sq_ptr) + p.sq_off.flags);
-        m_sq_array = reinterpret_cast<uint32_t*>(static_cast<char*>(m_sq_ptr) + p.sq_off.array);
+        m_sq_khead = reinterpret_cast<std::uint32_t*>(static_cast<char*>(m_sq_ptr) + p.sq_off.head);
+        m_sq_ktail = reinterpret_cast<std::uint32_t*>(static_cast<char*>(m_sq_ptr) + p.sq_off.tail);
+        m_sq_flags = reinterpret_cast<std::uint32_t*>(static_cast<char*>(m_sq_ptr) + p.sq_off.flags);
+        m_sq_array = reinterpret_cast<std::uint32_t*>(static_cast<char*>(m_sq_ptr) + p.sq_off.array);
 
         m_sqes_size = p.sq_entries * sizeof(struct io_uring_sqe);
-        m_sqes = reinterpret_cast<struct io_uring_sqe*>(::mmap(0, m_sqes_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, m_ring_fd, IORING_OFF_SQES));
+        m_sqes = reinterpret_cast<struct io_uring_sqe*>(::mmap(nullptr, m_sqes_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, m_ring_fd, IORING_OFF_SQES));
 
         if (m_sqes == MAP_FAILED) {
             m_fallback_epoll = std::make_unique<EpollMultiplexer>();
             return;
         }
 
-        m_cq_khead = reinterpret_cast<uint32_t*>(static_cast<char*>(m_cq_ptr) + p.cq_off.head);
-        m_cq_ktail = reinterpret_cast<uint32_t*>(static_cast<char*>(m_cq_ptr) + p.cq_off.tail);
+        m_cq_khead = reinterpret_cast<std::uint32_t*>(static_cast<char*>(m_cq_ptr) + p.cq_off.head);
+        m_cq_ktail = reinterpret_cast<std::uint32_t*>(static_cast<char*>(m_cq_ptr) + p.cq_off.tail);
         m_cqes = reinterpret_cast<struct io_uring_cqe*>(static_cast<char*>(m_cq_ptr) + p.cq_off.cqes);
     }
 
@@ -3297,68 +3384,74 @@ public:
         if (m_ring_fd >= 0) ::close(m_ring_fd);
     }
 
-    bool add_socket(socket_t sock) override {
+    COMPAT_NODISCARD auto add_socket(const socket_t sock) -> bool override {
         if (m_fallback_epoll) return m_fallback_epoll->add_socket(sock);
         if (m_ring_fd < 0) return false;
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_active_sockets.insert(sock);
-        uint32_t tail = *m_sq_ktail;
-        uint32_t index = tail & m_sq_mask;
-        struct io_uring_sqe* sqe = &m_sqes[index];
-        std::memset(sqe, 0, sizeof(*sqe));
-        sqe->opcode = IORING_OP_POLL_ADD;
-        sqe->fd = sock;
-        sqe->poll_events = POLLIN;
-        sqe->user_data = static_cast<uint64_t>(sock);
-
-        m_sq_array[index] = index;
-        tail++;
-        std::atomic_thread_fence(std::memory_order_release);
-        *m_sq_ktail = tail;
-
-        io_uring_enter_syscall(m_ring_fd, 1, 0, 0, nullptr);
+        m_active_sockets[sock] = false;
+        submit_poll_add_locked(sock, false);
         return true;
     }
 
-    bool remove_socket(socket_t sock) override {
+    auto remove_socket(const socket_t sock) -> bool override {
         if (m_fallback_epoll) return m_fallback_epoll->remove_socket(sock);
         if (m_ring_fd < 0) return false;
         std::lock_guard<std::mutex> lock(m_mutex);
         m_active_sockets.erase(sock);
-        uint32_t tail = *m_sq_ktail;
-        uint32_t index = tail & m_sq_mask;
+        std::uint32_t tail = *m_sq_ktail;
+        const std::uint32_t index = tail & m_sq_mask;
         struct io_uring_sqe* sqe = &m_sqes[index];
         std::memset(sqe, 0, sizeof(*sqe));
         sqe->opcode = IORING_OP_POLL_REMOVE;
-        sqe->addr = static_cast<uint64_t>(sock);
+        sqe->addr = static_cast<std::uint64_t>(sock);
         sqe->user_data = 0;
 
         m_sq_array[index] = index;
-        tail++;
+        ++tail;
         std::atomic_thread_fence(std::memory_order_release);
         *m_sq_ktail = tail;
 
-        io_uring_enter_syscall(m_ring_fd, 1, 0, 0, nullptr);
+        (void)io_uring_enter_syscall(m_ring_fd, 1, 0, 0, nullptr);
         return true;
     }
 
-    void poll_events(int timeout_ms, std::function<void(socket_t sock, bool is_read, bool is_write)> callback) override {
+    auto set_write_interest(const socket_t sock, const bool enable) -> bool override {
+        if (m_fallback_epoll) return m_fallback_epoll->set_write_interest(sock, enable);
+        if (m_ring_fd < 0) return false;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_active_sockets.find(sock);
+        if (it == m_active_sockets.end()) return false;
+        it->second = enable;
+        if (enable) {
+            submit_poll_add_locked(sock, true);
+        }
+        return true;
+    }
+
+    auto wake() noexcept -> void override {
         if (m_fallback_epoll) {
-            m_fallback_epoll->poll_events(timeout_ms, callback);
+            m_fallback_epoll->wake();
+        }
+    }
+
+    auto poll_events(const std::int32_t timeout_ms, EventCallback callback) -> void override {
+        if (m_fallback_epoll) {
+            m_fallback_epoll->poll_events(timeout_ms, std::move(callback));
             return;
         }
         if (m_ring_fd < 0) return;
-        io_uring_enter_syscall(m_ring_fd, 0, 0, 0, nullptr);
+        (void)io_uring_enter_syscall(m_ring_fd, 0, 0, 0, nullptr);
 
         struct ReadyEvent {
-            socket_t sock;
-            bool is_read;
-            bool is_write;
+            socket_t sock{};
+            bool is_read{false};
+            bool is_write{false};
+            bool is_error{false};
         };
         std::vector<ReadyEvent> events_to_dispatch;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            uint32_t head = *m_cq_khead;
+            std::uint32_t head = *m_cq_khead;
             while (head != *m_cq_ktail) {
                 struct io_uring_cqe* cqe = &m_cqes[head & m_cq_mask];
                 if (cqe->user_data != 0 && cqe->res > 0) {
@@ -3366,37 +3459,23 @@ public:
                     if (m_active_sockets.find(sock) != m_active_sockets.end()) {
                         const bool is_read = (cqe->res & POLLIN) != 0;
                         const bool is_write = (cqe->res & POLLOUT) != 0;
-                        events_to_dispatch.push_back({sock, is_read, is_write});
+                        const bool is_error = (cqe->res & (POLLERR | POLLHUP)) != 0;
+                        events_to_dispatch.push_back(ReadyEvent{sock, is_read, is_write, is_error});
                     }
                 }
-                head++;
+                ++head;
             }
             std::atomic_thread_fence(std::memory_order_release);
             *m_cq_khead = head;
         }
 
-        // Dispatch callbacks OUTSIDE m_mutex lock to completely avoid recursive mutex deadlock
         for (const auto& ev : events_to_dispatch) {
-            callback(ev.sock, ev.is_read, ev.is_write);
-            
-            // Re-arm active socket poll
+            callback(ev.sock, ev.is_read, ev.is_write, ev.is_error);
+
             std::lock_guard<std::mutex> lock(m_mutex);
-            if (m_active_sockets.find(ev.sock) != m_active_sockets.end()) {
-                uint32_t tail = *m_sq_ktail;
-                uint32_t index = tail & m_sq_mask;
-                struct io_uring_sqe* sqe = &m_sqes[index];
-                std::memset(sqe, 0, sizeof(*sqe));
-                sqe->opcode = IORING_OP_POLL_ADD;
-                sqe->fd = ev.sock;
-                sqe->poll_events = POLLIN;
-                sqe->user_data = static_cast<uint64_t>(ev.sock);
-
-                m_sq_array[index] = index;
-                tail++;
-                std::atomic_thread_fence(std::memory_order_release);
-                *m_sq_ktail = tail;
-
-                io_uring_enter_syscall(m_ring_fd, 1, 0, 0, nullptr);
+            const auto it = m_active_sockets.find(ev.sock);
+            if (it != m_active_sockets.end()) {
+                submit_poll_add_locked(ev.sock, it->second);
             }
         }
 
@@ -3407,45 +3486,93 @@ public:
 };
 #endif
 #elif defined(HTTPLIB23_PLATFORM_MACOS)
-class KqueueMultiplexer : public IOMultiplexer {
+/// <summary>
+/// macOS kqueue multiplexer supporting EVFILT_READ, on-demand EVFILT_WRITE, and EVFILT_USER wakeup.
+/// 支援 EVFILT_READ、按需 EVFILT_WRITE 與 EVFILT_USER 喚醒之 macOS kqueue 多路復用器。
+/// </summary>
+class KqueueMultiplexer final : public IOMultiplexer {
 private:
-    int kq_fd = -1;
+    static constexpr uintptr_t WAKE_IDENT = 1u;
+    int m_kq_fd{-1};
 
 public:
-    KqueueMultiplexer() {
-        kq_fd = ::kqueue();
-    }
-    ~KqueueMultiplexer() override {
-        if (kq_fd != -1) {
-            ::close(kq_fd);
+    KqueueMultiplexer() noexcept {
+        m_kq_fd = ::kqueue();
+        if (m_kq_fd != -1) {
+            struct kevent ev{};
+            EV_SET(&ev, WAKE_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+            (void)::kevent(m_kq_fd, &ev, 1, nullptr, 0, nullptr);
         }
     }
 
-    bool add_socket(socket_t sock) override {
-        struct kevent ev;
-        EV_SET(&ev, sock, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, nullptr);
-        return ::kevent(kq_fd, &ev, 1, nullptr, 0, nullptr) == 0;
+    ~KqueueMultiplexer() override {
+        if (m_kq_fd != -1) {
+            ::close(m_kq_fd);
+            m_kq_fd = -1;
+        }
     }
 
-    bool remove_socket(socket_t sock) override {
-        struct kevent ev;
-        EV_SET(&ev, sock, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
-        return ::kevent(kq_fd, &ev, 1, nullptr, 0, nullptr) == 0;
+    KqueueMultiplexer(const KqueueMultiplexer&) = delete;
+    auto operator=(const KqueueMultiplexer&) -> KqueueMultiplexer& = delete;
+
+    COMPAT_NODISCARD auto is_valid() const noexcept -> bool {
+        return m_kq_fd != -1;
     }
 
-    void poll_events(int timeout_ms, std::function<void(socket_t sock, bool is_read, bool is_write)> callback) override {
-        constexpr int MAX_EVENTS = 64;
-        struct kevent events[MAX_EVENTS];
-        struct timespec ts;
-        ts.tv_sec = timeout_ms / 1000;
-        ts.tv_nsec = (timeout_ms % 1000) * 1000000;
+    COMPAT_NODISCARD auto add_socket(const socket_t sock) -> bool override {
+        if (m_kq_fd == -1 || sock == invalid_socket) return false;
+        struct kevent ev{};
+        EV_SET(&ev, static_cast<uintptr_t>(sock), EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, nullptr);
+        return ::kevent(m_kq_fd, &ev, 1, nullptr, 0, nullptr) == 0;
+    }
 
-        const int nev = ::kevent(kq_fd, nullptr, 0, events, MAX_EVENTS, (timeout_ms >= 0 ? &ts : nullptr));
+    auto remove_socket(const socket_t sock) -> bool override {
+        if (m_kq_fd == -1 || sock == invalid_socket) return false;
+        struct kevent evs[2]{};
+        EV_SET(&evs[0], static_cast<uintptr_t>(sock), EVFILT_READ, EV_DELETE, 0, 0, nullptr);
+        EV_SET(&evs[1], static_cast<uintptr_t>(sock), EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
+        (void)::kevent(m_kq_fd, &evs[0], 1, nullptr, 0, nullptr);
+        (void)::kevent(m_kq_fd, &evs[1], 1, nullptr, 0, nullptr);
+        return true;
+    }
+
+    auto set_write_interest(const socket_t sock, const bool enable) -> bool override {
+        if (m_kq_fd == -1 || sock == invalid_socket) return false;
+        struct kevent ev{};
+        if (enable) {
+            EV_SET(&ev, static_cast<uintptr_t>(sock), EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, 0, nullptr);
+            return ::kevent(m_kq_fd, &ev, 1, nullptr, 0, nullptr) == 0;
+        }
+        EV_SET(&ev, static_cast<uintptr_t>(sock), EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
+        const int rc = ::kevent(m_kq_fd, &ev, 1, nullptr, 0, nullptr);
+        return rc == 0 || errno == ENOENT;
+    }
+
+    auto wake() noexcept -> void override {
+        if (m_kq_fd == -1) return;
+        struct kevent ev{};
+        EV_SET(&ev, WAKE_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+        (void)::kevent(m_kq_fd, &ev, 1, nullptr, 0, nullptr);
+    }
+
+    auto poll_events(const std::int32_t timeout_ms, EventCallback callback) -> void override {
+        if (m_kq_fd == -1) return;
+        constexpr std::int32_t MAX_EVENTS = 128;
+        struct kevent events[MAX_EVENTS]{};
+        struct timespec ts{};
+        ts.tv_sec = static_cast<decltype(ts.tv_sec)>(timeout_ms / 1000);
+        ts.tv_nsec = static_cast<decltype(ts.tv_nsec)>((timeout_ms % 1000) * 1000000);
+
+        const int nev = ::kevent(m_kq_fd, nullptr, 0, events, MAX_EVENTS, (timeout_ms >= 0 ? &ts : nullptr));
         for (int i = 0; i < nev; ++i) {
+            if (events[i].filter == EVFILT_USER) {
+                continue;
+            }
             const socket_t sock = static_cast<socket_t>(events[i].ident);
             const bool is_read = (events[i].filter == EVFILT_READ);
             const bool is_write = (events[i].filter == EVFILT_WRITE);
-            callback(sock, is_read, is_write);
+            const bool is_error = ((events[i].flags & EV_EOF) != 0) || ((events[i].flags & EV_ERROR) != 0);
+            callback(sock, is_read, is_write, is_error);
         }
     }
 };
@@ -3881,6 +4008,8 @@ struct WriteChunk {
     HANDLE file_handle{INVALID_HANDLE_VALUE};
     TRANSMIT_FILE_BUFFERS tf_buffers{};
     bool tf_in_flight{false};
+#else
+    int file_fd{-1};
 #endif
 
     /// <summary>
@@ -3892,6 +4021,11 @@ struct WriteChunk {
         if (file_handle != INVALID_HANDLE_VALUE) {
             ::CloseHandle(file_handle);
             file_handle = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (file_fd >= 0) {
+            ::close(file_fd);
+            file_fd = -1;
         }
 #endif
     }
@@ -3979,12 +4113,16 @@ struct ConnectionSession {
     std::mutex write_mutex{};
     std::deque<WriteChunk> write_queue{};
     bool write_in_progress{false};
+    std::atomic<bool> is_writing{false};
+    std::size_t reactor_id{0};
+    bool closing_after_write{false};
 
 #if defined(HTTPLIB23_PLATFORM_WINDOWS)
     IoContext read_io{};
     IoContext write_io{};
-    std::atomic<bool> is_writing{false};
     bool skip_iocp_on_success{false};
+#else
+    bool write_interest{false};
 #endif
 
     /// <summary>
@@ -4019,13 +4157,17 @@ struct ConnectionSession {
             write_queue.clear();
             write_in_progress = false;
         }
-#if defined(HTTPLIB23_PLATFORM_WINDOWS)
         is_writing.store(false, std::memory_order_relaxed);
+        reactor_id = 0;
+        closing_after_write = false;
+#if defined(HTTPLIB23_PLATFORM_WINDOWS)
         skip_iocp_on_success = false;
         read_io.socket = sock;
         read_io.owner.reset();
         write_io.socket = sock;
         write_io.owner.reset();
+#else
+        write_interest = false;
 #endif
         touch();
     }
@@ -4535,8 +4677,7 @@ public:
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
             // Also give queued responses a brief moment to flush to the kernel socket buffer.
-#if defined(HTTPLIB23_PLATFORM_WINDOWS)
-            const auto flush_wait = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+            const auto flush_wait = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
             while (std::chrono::steady_clock::now() < flush_wait) {
                 bool any_writing = false;
                 {
@@ -4551,7 +4692,6 @@ public:
                 if (!any_writing) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
-#endif
         }
 
         // Phase 2: stop server loop, cancel remaining sessions, and join threads.
@@ -4645,58 +4785,257 @@ private:
     }
 
 #if !defined(HTTPLIB23_PLATFORM_WINDOWS)
-    static auto wait_socket_writable(const socket_t sock, const int timeout_ms) noexcept -> bool {
-        fd_set wfds;
-        FD_ZERO(&wfds);
-        FD_SET(sock, &wfds);
-        struct timeval tv{};
-        tv.tv_sec = static_cast<decltype(tv.tv_sec)>(timeout_ms / 1000);
-        tv.tv_usec = static_cast<decltype(tv.tv_usec)>((timeout_ms % 1000) * 1000);
-        const int rc = ::select(sock + 1, nullptr, &wfds, nullptr, &tv);
-        return rc > 0;
+    static auto clear_posix_write_queue(const std::shared_ptr<ConnectionSession>& session) noexcept -> void {
+        for (auto& ch : session->write_queue) {
+            ch.close_file_handle();
+        }
+        session->write_queue.clear();
+        session->write_in_progress = false;
+        session->is_writing.store(false, std::memory_order_release);
     }
 
-    static auto write_iov_all(const socket_t sock, const char* hdr, const std::size_t hdr_len, const char* body, const std::size_t body_len) noexcept -> bool {
-        struct iovec iov[2];
-        int iov_idx = 0;
-        iov[0].iov_base = const_cast<char*>(hdr);
-        iov[0].iov_len = hdr_len;
-        iov[1].iov_base = const_cast<char*>(body);
-        iov[1].iov_len = body_len;
+    static auto advance_posix_chunk(WriteChunk& front, std::size_t remaining) noexcept -> void {
+        if (front.header_offset < front.header.size()) {
+            const std::size_t h_rem = front.header.size() - front.header_offset;
+            const std::size_t consumed = (remaining < h_rem) ? remaining : h_rem;
+            front.header_offset += consumed;
+            remaining -= consumed;
+        }
+        if (remaining > 0 && front.body_offset < front.body.size()) {
+            const std::size_t b_rem = front.body.size() - front.body_offset;
+            const std::size_t consumed = (remaining < b_rem) ? remaining : b_rem;
+            front.body_offset += consumed;
+        }
+    }
 
-        while (iov_idx < 2 && iov[iov_idx].iov_len == 0) ++iov_idx;
+    static auto write_503_nonblocking(const socket_t client_sock) noexcept -> void {
+        static constexpr char RESP_503[] =
+            "HTTP/1.1 503 Service Unavailable\r\n"
+            "Content-Type: text/plain\r\n"
+            "Content-Length: 19\r\n"
+            "Connection: close\r\n\r\n"
+            "Service Unavailable";
+#if defined(HTTPLIB23_PLATFORM_LINUX)
+        const ssize_t rc = ::send(client_sock, RESP_503, sizeof(RESP_503) - 1, MSG_NOSIGNAL);
+#else
+        const ssize_t rc = ::send(client_sock, RESP_503, sizeof(RESP_503) - 1, 0);
+#endif
+        (void)rc;
+        ::shutdown(client_sock, SHUT_WR);
+        close_socket(client_sock);
+    }
 
-        int eagain_waits = 0;
-        while (iov_idx < 2) {
-            const ssize_t n = ::writev(sock, iov + iov_idx, 2 - iov_idx);
-            if (n > 0) {
-                eagain_waits = 0;
-                std::size_t rem = static_cast<std::size_t>(n);
-                while (iov_idx < 2 && rem > 0) {
-                    if (rem < iov[iov_idx].iov_len) {
-                        iov[iov_idx].iov_base = static_cast<char*>(iov[iov_idx].iov_base) + rem;
-                        iov[iov_idx].iov_len -= rem;
-                        rem = 0;
-                    } else {
-                        rem -= iov[iov_idx].iov_len;
-                        iov[iov_idx].iov_len = 0;
-                        ++iov_idx;
+    auto set_posix_write_interest(const std::shared_ptr<ConnectionSession>& session, const bool enable) noexcept -> void {
+        if (!session || !m_multiplexer || session->closed.load(std::memory_order_acquire)) return;
+        if (session->write_interest != enable) {
+            session->write_interest = enable;
+            (void)m_multiplexer->set_write_interest(session->socket, enable);
+        }
+    }
+
+    /// <summary>
+    /// Drives the POSIX per-session async write queue using non-blocking writev() and zero-copy sendfile().
+    /// 使用非阻塞 writev() 與零拷貝 sendfile() 推進 POSIX 每連線非同步寫入佇列。
+    /// </summary>
+    auto drive_posix_writes(const std::shared_ptr<ConnectionSession>& session) noexcept -> void {
+        if (!session || session->closed.load(std::memory_order_acquire)) return;
+
+        bool need_close = false;
+        bool write_error = false;
+        {
+            std::lock_guard<std::mutex> lock(session->write_mutex);
+            if (session->closed.load(std::memory_order_acquire)) return;
+
+            while (!session->write_queue.empty()) {
+                WriteChunk& front = session->write_queue.front();
+
+                if (front.is_file) {
+                    // Step 1: flush serialized HTTP response headers before streaming file bytes.
+                    // 步驟 1：先送出已序列化的 HTTP 回應標頭，再串流檔案內容。
+                    while (front.header_offset < front.header.size()) {
+                        const char* ptr = front.header.data() + front.header_offset;
+                        const std::size_t rem = front.header.size() - front.header_offset;
+#if defined(HTTPLIB23_PLATFORM_LINUX)
+                        const ssize_t n = ::send(session->socket, ptr, rem, MSG_NOSIGNAL);
+#else
+                        const ssize_t n = ::send(session->socket, ptr, rem, 0);
+#endif
+                        if (n > 0) {
+                            front.header_offset += static_cast<std::size_t>(n);
+                            session->touch();
+                        } else if (n < 0) {
+                            const int err = get_last_socket_error();
+                            if (err == EINTR) continue;
+                            if (err == EAGAIN || err == EWOULDBLOCK) {
+                                session->write_in_progress = true;
+                                session->is_writing.store(true, std::memory_order_release);
+                                set_posix_write_interest(session, true);
+                                return;
+                            }
+                            clear_posix_write_queue(session);
+                            write_error = true;
+                            break;
+                        } else {
+                            clear_posix_write_queue(session);
+                            write_error = true;
+                            break;
+                        }
+                    }
+                    if (write_error) break;
+
+                    // Step 2: stream file range via OS zero-copy sendfile().
+                    // 步驟 2：透過作業系統零拷貝 sendfile() 串流檔案區段。
+                    if (front.file_fd < 0) {
+                        front.file_fd = ::open(front.file_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+                        if (front.file_fd < 0) {
+                            clear_posix_write_queue(session);
+                            write_error = true;
+                            break;
+                        }
+                    }
+
+                    bool would_block = false;
+                    while (front.file_remaining > 0) {
+                        static constexpr std::uint64_t MAX_SENDFILE_SLICE = 16ULL * 1024ULL * 1024ULL;
+                        const std::uint64_t slice = (front.file_remaining > MAX_SENDFILE_SLICE) ? MAX_SENDFILE_SLICE : front.file_remaining;
+#if defined(HTTPLIB23_PLATFORM_LINUX)
+                        off_t off = static_cast<off_t>(front.file_offset);
+                        const ssize_t sent = ::sendfile(session->socket, front.file_fd, &off, static_cast<std::size_t>(slice));
+                        if (sent > 0) {
+                            front.file_offset += static_cast<std::uint64_t>(sent);
+                            front.file_remaining -= static_cast<std::uint64_t>(sent);
+                            session->touch();
+                        } else if (sent < 0) {
+                            const int err = get_last_socket_error();
+                            if (err == EINTR) continue;
+                            if (err == EAGAIN || err == EWOULDBLOCK) {
+                                would_block = true;
+                                break;
+                            }
+                            clear_posix_write_queue(session);
+                            write_error = true;
+                            break;
+                        } else {
+                            // Unexpected EOF before expected length.
+                            clear_posix_write_queue(session);
+                            write_error = true;
+                            break;
+                        }
+#elif defined(HTTPLIB23_PLATFORM_MACOS)
+                        off_t len = static_cast<off_t>(slice);
+                        const int rc = ::sendfile(front.file_fd, session->socket, static_cast<off_t>(front.file_offset), &len, nullptr, 0);
+                        if (len > 0) {
+                            front.file_offset += static_cast<std::uint64_t>(len);
+                            front.file_remaining -= static_cast<std::uint64_t>(len);
+                            session->touch();
+                        }
+                        if (rc != 0) {
+                            const int err = get_last_socket_error();
+                            if (err == EINTR) continue;
+                            if (err == EAGAIN || err == EWOULDBLOCK) {
+                                would_block = true;
+                                break;
+                            }
+                            clear_posix_write_queue(session);
+                            write_error = true;
+                            break;
+                        } else if (len == 0) {
+                            clear_posix_write_queue(session);
+                            write_error = true;
+                            break;
+                        }
+#else
+                        clear_posix_write_queue(session);
+                        write_error = true;
+                        break;
+#endif
+                    }
+                    if (write_error) break;
+                    if (would_block) {
+                        session->write_in_progress = true;
+                        session->is_writing.store(true, std::memory_order_release);
+                        set_posix_write_interest(session, true);
+                        return;
+                    }
+                } else {
+                    struct iovec iov[2]{};
+                    int iov_cnt = 0;
+                    if (front.header_offset < front.header.size()) {
+                        iov[iov_cnt].iov_base = const_cast<char*>(front.header.data() + front.header_offset);
+                        iov[iov_cnt].iov_len = front.header.size() - front.header_offset;
+                        ++iov_cnt;
+                    }
+                    if (front.body_offset < front.body.size()) {
+                        iov[iov_cnt].iov_base = const_cast<char*>(front.body.data() + front.body_offset);
+                        iov[iov_cnt].iov_len = front.body.size() - front.body_offset;
+                        ++iov_cnt;
+                    }
+                    if (iov_cnt > 0) {
+                        const ssize_t n = ::writev(session->socket, iov, iov_cnt);
+                        if (n > 0) {
+                            advance_posix_chunk(front, static_cast<std::size_t>(n));
+                            session->touch();
+                            if (!front.is_complete()) {
+                                continue;
+                            }
+                        } else if (n < 0) {
+                            const int err = get_last_socket_error();
+                            if (err == EINTR) continue;
+                            if (err == EAGAIN || err == EWOULDBLOCK) {
+                                session->write_in_progress = true;
+                                session->is_writing.store(true, std::memory_order_release);
+                                set_posix_write_interest(session, true);
+                                return;
+                            }
+                            clear_posix_write_queue(session);
+                            write_error = true;
+                            break;
+                        } else {
+                            clear_posix_write_queue(session);
+                            write_error = true;
+                            break;
+                        }
                     }
                 }
-            } else if (n < 0) {
-                const int err = get_last_socket_error();
-                if (err == EINTR) continue;
-                if (err == EAGAIN || err == EWOULDBLOCK) {
-                    if (++eagain_waits > 100 || !wait_socket_writable(sock, 100)) {
-                        return false;
+
+                if (front.is_complete()) {
+                    front.close_file_handle();
+                    const bool close_after = front.close_after;
+                    session->write_queue.pop_front();
+                    if (close_after) {
+                        clear_posix_write_queue(session);
+                        set_posix_write_interest(session, false);
+                        need_close = true;
+                        break;
                     }
-                    continue;
                 }
-                return false;
-            } else {
-                return false;
+            }
+
+            if (!need_close && !write_error) {
+                session->write_in_progress = false;
+                session->is_writing.store(false, std::memory_order_release);
+                set_posix_write_interest(session, false);
             }
         }
+
+        if (need_close) {
+            ::shutdown(session->socket, SHUT_WR);
+            remove_session(session->socket);
+        } else if (write_error) {
+            remove_session(session->socket);
+        }
+    }
+
+    auto enqueue_write_posix(const std::shared_ptr<ConnectionSession>& session, WriteChunk chunk) noexcept -> bool {
+        if (!session || session->closed.load(std::memory_order_acquire)) return false;
+        {
+            std::lock_guard<std::mutex> lock(session->write_mutex);
+            if (session->closed.load(std::memory_order_acquire)) return false;
+            session->write_queue.push_back(std::move(chunk));
+            session->write_in_progress = true;
+            session->is_writing.store(true, std::memory_order_release);
+        }
+        drive_posix_writes(session);
         return true;
     }
 #endif
@@ -4711,18 +5050,10 @@ private:
         enqueue_write(session, std::move(chunk));
         return true;
 #else
-        bool ok = false;
-        {
-            std::lock_guard<std::mutex> lock(session->write_mutex);
-            if (!session->closed.load(std::memory_order_acquire)) {
-                ok = write_iov_all(session->socket, bytes.data(), bytes.size(), nullptr, 0);
-            }
-        }
-        if (close_after) {
-            ::shutdown(session->socket, SHUT_WR);
-            remove_session(session->socket);
-        }
-        return ok;
+        WriteChunk chunk;
+        chunk.header = std::move(bytes);
+        chunk.close_after = close_after;
+        return enqueue_write_posix(session, std::move(chunk));
 #endif
     }
 
@@ -5367,7 +5698,7 @@ private:
 #else
     void posix_poll_loop() noexcept {
         while (m_running) {
-            m_multiplexer->poll_events(50, [this](socket_t fd, bool is_read, bool /*is_write*/) {
+            m_multiplexer->poll_events(50, [this](socket_t fd, bool is_read, bool is_write, bool is_error) {
                 if (!m_running) return;
 
                 const socket_t listen_fd = m_listen_socket.load(std::memory_order_acquire);
@@ -5391,15 +5722,7 @@ private:
 
                             if (m_limits.max_connections > 0 &&
                                 m_active_connections.load(std::memory_order_acquire) >= m_limits.max_connections) {
-                                static constexpr char RESP_503[] =
-                                    "HTTP/1.1 503 Service Unavailable\r\n"
-                                    "Content-Type: text/plain\r\n"
-                                    "Content-Length: 19\r\n"
-                                    "Connection: close\r\n\r\n"
-                                    "Service Unavailable";
-                                write_iov_all(client_sock, RESP_503, sizeof(RESP_503) - 1, nullptr, 0);
-                                ::shutdown(client_sock, SHUT_WR);
-                                close_socket(client_sock);
+                                write_503_nonblocking(client_sock);
                                 continue;
                             }
 
@@ -5411,34 +5734,48 @@ private:
                                 m_active_connections.fetch_add(1, std::memory_order_acq_rel);
                             }
 
-                            m_multiplexer->add_socket(client_sock);
+                            if (!m_multiplexer->add_socket(client_sock)) {
+                                remove_session(client_sock);
+                            }
                         }
                     }
                 } else {
-                    if (is_read) {
-                        std::shared_ptr<ConnectionSession> session;
-                        {
-                            std::lock_guard<std::mutex> lock(m_session_mutex);
-                            const auto it = m_sessions.find(fd);
-                            if (it != m_sessions.end()) {
-                                session = it->second;
-                            }
+                    std::shared_ptr<ConnectionSession> session;
+                    {
+                        std::lock_guard<std::mutex> lock(m_session_mutex);
+                        const auto it = m_sessions.find(fd);
+                        if (it != m_sessions.end()) {
+                            session = it->second;
                         }
+                    }
+                    if (!session) return;
 
-                        if (!session) return;
+                    if (is_write) {
+                        drive_posix_writes(session);
+                        if (session->closed.load(std::memory_order_acquire)) {
+                            return;
+                        }
+                    }
 
+                    if (is_read && !session->closing_after_write) {
                         char buf[8192];
-                        bool client_closed = false;
+                        bool peer_closed = false;
 
                         while (true) {
                             const ssize_t bytes_read = ::recv(fd, buf, sizeof(buf), 0);
                             if (bytes_read > 0) {
                                 if (!process_read_bytes(session, buf, static_cast<std::size_t>(bytes_read))) {
-                                    client_closed = true;
+                                    // Preserve session if a close_after WriteChunk is still flushing.
+                                    // 若仍有 close_after WriteChunk 待送出，保留連線待寫完後才關閉。
+                                    if (session->is_writing.load(std::memory_order_acquire)) {
+                                        session->closing_after_write = true;
+                                    } else {
+                                        peer_closed = true;
+                                    }
                                     break;
                                 }
                             } else if (bytes_read == 0) {
-                                client_closed = true;
+                                peer_closed = true;
                                 break;
                             } else {
                                 const int err = get_last_socket_error();
@@ -5446,12 +5783,19 @@ private:
                                 if (err == EAGAIN || err == EWOULDBLOCK) {
                                     break;
                                 }
-                                client_closed = true;
+                                peer_closed = true;
                                 break;
                             }
                         }
 
-                        if (client_closed) {
+                        if (peer_closed) {
+                            remove_session(fd);
+                            return;
+                        }
+                    }
+
+                    if (is_error && !session->closed.load(std::memory_order_acquire)) {
+                        if (!session->is_writing.load(std::memory_order_acquire)) {
                             remove_session(fd);
                         }
                     }
@@ -5513,6 +5857,7 @@ private:
 #else
         std::lock_guard<std::mutex> wlock(session->write_mutex);
         if (session->closed.exchange(true, std::memory_order_acq_rel)) return;
+        clear_posix_write_queue(session);
         if (m_multiplexer) {
             m_multiplexer->remove_socket(sock);
         }
@@ -5657,33 +6002,20 @@ private:
         }
         enqueue_write(session, std::move(chunk));
 #else
-        std::string header_buf = res.serialize_headers();
-        std::string body_buf;
+        WriteChunk chunk;
+        chunk.header = res.serialize_headers();
+        chunk.close_after = !keep_alive_override;
         if (!suppress_body) {
             if (res.file.active) {
-                // POSIX fallback reads range into memory; zero-copy sendfile() tracked in Linux Issue #4.
-                std::ifstream ifs(res.file.path, std::ios::binary);
-                if (ifs) {
-                    ifs.seekg(static_cast<std::streamoff>(res.file.offset));
-                    body_buf.resize(static_cast<std::size_t>(res.file.length));
-                    if (res.file.length > 0) {
-                        ifs.read(&body_buf[0], static_cast<std::streamsize>(res.file.length));
-                    }
-                }
+                chunk.is_file = true;
+                chunk.file_path = std::move(res.file.path);
+                chunk.file_offset = res.file.offset;
+                chunk.file_remaining = res.file.length;
             } else {
-                body_buf = std::move(res.body);
+                chunk.body = std::move(res.body);
             }
         }
-        {
-            std::lock_guard<std::mutex> lock(session->write_mutex);
-            if (!session->closed.load(std::memory_order_acquire)) {
-                (void)write_iov_all(session->socket, header_buf.data(), header_buf.size(), body_buf.data(), body_buf.size());
-            }
-        }
-        if (!keep_alive_override) {
-            ::shutdown(session->socket, SHUT_WR);
-            remove_session(session->socket);
-        }
+        (void)enqueue_write_posix(session, std::move(chunk));
 #endif
     }
 

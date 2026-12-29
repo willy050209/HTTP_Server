@@ -38,6 +38,8 @@ struct WriteChunk {
     HANDLE file_handle{INVALID_HANDLE_VALUE};
     TRANSMIT_FILE_BUFFERS tf_buffers{};
     bool tf_in_flight{false};
+#else
+    int file_fd{-1};
 #endif
 
     /// <summary>
@@ -49,6 +51,11 @@ struct WriteChunk {
         if (file_handle != INVALID_HANDLE_VALUE) {
             ::CloseHandle(file_handle);
             file_handle = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (file_fd >= 0) {
+            ::close(file_fd);
+            file_fd = -1;
         }
 #endif
     }
@@ -136,12 +143,16 @@ struct ConnectionSession {
     std::mutex write_mutex{};
     std::deque<WriteChunk> write_queue{};
     bool write_in_progress{false};
+    std::atomic<bool> is_writing{false};
+    std::size_t reactor_id{0};
+    bool closing_after_write{false};
 
 #if defined(HTTPLIB23_PLATFORM_WINDOWS)
     IoContext read_io{};
     IoContext write_io{};
-    std::atomic<bool> is_writing{false};
     bool skip_iocp_on_success{false};
+#else
+    bool write_interest{false};
 #endif
 
     /// <summary>
@@ -176,13 +187,17 @@ struct ConnectionSession {
             write_queue.clear();
             write_in_progress = false;
         }
-#if defined(HTTPLIB23_PLATFORM_WINDOWS)
         is_writing.store(false, std::memory_order_relaxed);
+        reactor_id = 0;
+        closing_after_write = false;
+#if defined(HTTPLIB23_PLATFORM_WINDOWS)
         skip_iocp_on_success = false;
         read_io.socket = sock;
         read_io.owner.reset();
         write_io.socket = sock;
         write_io.owner.reset();
+#else
+        write_interest = false;
 #endif
         touch();
     }

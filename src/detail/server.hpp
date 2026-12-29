@@ -432,8 +432,7 @@ public:
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
             // Also give queued responses a brief moment to flush to the kernel socket buffer.
-#if defined(HTTPLIB23_PLATFORM_WINDOWS)
-            const auto flush_wait = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+            const auto flush_wait = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
             while (std::chrono::steady_clock::now() < flush_wait) {
                 bool any_writing = false;
                 {
@@ -448,7 +447,6 @@ public:
                 if (!any_writing) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
-#endif
         }
 
         // Phase 2: stop server loop, cancel remaining sessions, and join threads.
@@ -542,58 +540,257 @@ private:
     }
 
 #if !defined(HTTPLIB23_PLATFORM_WINDOWS)
-    static auto wait_socket_writable(const socket_t sock, const int timeout_ms) noexcept -> bool {
-        fd_set wfds;
-        FD_ZERO(&wfds);
-        FD_SET(sock, &wfds);
-        struct timeval tv{};
-        tv.tv_sec = static_cast<decltype(tv.tv_sec)>(timeout_ms / 1000);
-        tv.tv_usec = static_cast<decltype(tv.tv_usec)>((timeout_ms % 1000) * 1000);
-        const int rc = ::select(sock + 1, nullptr, &wfds, nullptr, &tv);
-        return rc > 0;
+    static auto clear_posix_write_queue(const std::shared_ptr<ConnectionSession>& session) noexcept -> void {
+        for (auto& ch : session->write_queue) {
+            ch.close_file_handle();
+        }
+        session->write_queue.clear();
+        session->write_in_progress = false;
+        session->is_writing.store(false, std::memory_order_release);
     }
 
-    static auto write_iov_all(const socket_t sock, const char* hdr, const std::size_t hdr_len, const char* body, const std::size_t body_len) noexcept -> bool {
-        struct iovec iov[2];
-        int iov_idx = 0;
-        iov[0].iov_base = const_cast<char*>(hdr);
-        iov[0].iov_len = hdr_len;
-        iov[1].iov_base = const_cast<char*>(body);
-        iov[1].iov_len = body_len;
+    static auto advance_posix_chunk(WriteChunk& front, std::size_t remaining) noexcept -> void {
+        if (front.header_offset < front.header.size()) {
+            const std::size_t h_rem = front.header.size() - front.header_offset;
+            const std::size_t consumed = (remaining < h_rem) ? remaining : h_rem;
+            front.header_offset += consumed;
+            remaining -= consumed;
+        }
+        if (remaining > 0 && front.body_offset < front.body.size()) {
+            const std::size_t b_rem = front.body.size() - front.body_offset;
+            const std::size_t consumed = (remaining < b_rem) ? remaining : b_rem;
+            front.body_offset += consumed;
+        }
+    }
 
-        while (iov_idx < 2 && iov[iov_idx].iov_len == 0) ++iov_idx;
+    static auto write_503_nonblocking(const socket_t client_sock) noexcept -> void {
+        static constexpr char RESP_503[] =
+            "HTTP/1.1 503 Service Unavailable\r\n"
+            "Content-Type: text/plain\r\n"
+            "Content-Length: 19\r\n"
+            "Connection: close\r\n\r\n"
+            "Service Unavailable";
+#if defined(HTTPLIB23_PLATFORM_LINUX)
+        const ssize_t rc = ::send(client_sock, RESP_503, sizeof(RESP_503) - 1, MSG_NOSIGNAL);
+#else
+        const ssize_t rc = ::send(client_sock, RESP_503, sizeof(RESP_503) - 1, 0);
+#endif
+        (void)rc;
+        ::shutdown(client_sock, SHUT_WR);
+        close_socket(client_sock);
+    }
 
-        int eagain_waits = 0;
-        while (iov_idx < 2) {
-            const ssize_t n = ::writev(sock, iov + iov_idx, 2 - iov_idx);
-            if (n > 0) {
-                eagain_waits = 0;
-                std::size_t rem = static_cast<std::size_t>(n);
-                while (iov_idx < 2 && rem > 0) {
-                    if (rem < iov[iov_idx].iov_len) {
-                        iov[iov_idx].iov_base = static_cast<char*>(iov[iov_idx].iov_base) + rem;
-                        iov[iov_idx].iov_len -= rem;
-                        rem = 0;
-                    } else {
-                        rem -= iov[iov_idx].iov_len;
-                        iov[iov_idx].iov_len = 0;
-                        ++iov_idx;
+    auto set_posix_write_interest(const std::shared_ptr<ConnectionSession>& session, const bool enable) noexcept -> void {
+        if (!session || !m_multiplexer || session->closed.load(std::memory_order_acquire)) return;
+        if (session->write_interest != enable) {
+            session->write_interest = enable;
+            (void)m_multiplexer->set_write_interest(session->socket, enable);
+        }
+    }
+
+    /// <summary>
+    /// Drives the POSIX per-session async write queue using non-blocking writev() and zero-copy sendfile().
+    /// 使用非阻塞 writev() 與零拷貝 sendfile() 推進 POSIX 每連線非同步寫入佇列。
+    /// </summary>
+    auto drive_posix_writes(const std::shared_ptr<ConnectionSession>& session) noexcept -> void {
+        if (!session || session->closed.load(std::memory_order_acquire)) return;
+
+        bool need_close = false;
+        bool write_error = false;
+        {
+            std::lock_guard<std::mutex> lock(session->write_mutex);
+            if (session->closed.load(std::memory_order_acquire)) return;
+
+            while (!session->write_queue.empty()) {
+                WriteChunk& front = session->write_queue.front();
+
+                if (front.is_file) {
+                    // Step 1: flush serialized HTTP response headers before streaming file bytes.
+                    // 步驟 1：先送出已序列化的 HTTP 回應標頭，再串流檔案內容。
+                    while (front.header_offset < front.header.size()) {
+                        const char* ptr = front.header.data() + front.header_offset;
+                        const std::size_t rem = front.header.size() - front.header_offset;
+#if defined(HTTPLIB23_PLATFORM_LINUX)
+                        const ssize_t n = ::send(session->socket, ptr, rem, MSG_NOSIGNAL);
+#else
+                        const ssize_t n = ::send(session->socket, ptr, rem, 0);
+#endif
+                        if (n > 0) {
+                            front.header_offset += static_cast<std::size_t>(n);
+                            session->touch();
+                        } else if (n < 0) {
+                            const int err = get_last_socket_error();
+                            if (err == EINTR) continue;
+                            if (err == EAGAIN || err == EWOULDBLOCK) {
+                                session->write_in_progress = true;
+                                session->is_writing.store(true, std::memory_order_release);
+                                set_posix_write_interest(session, true);
+                                return;
+                            }
+                            clear_posix_write_queue(session);
+                            write_error = true;
+                            break;
+                        } else {
+                            clear_posix_write_queue(session);
+                            write_error = true;
+                            break;
+                        }
+                    }
+                    if (write_error) break;
+
+                    // Step 2: stream file range via OS zero-copy sendfile().
+                    // 步驟 2：透過作業系統零拷貝 sendfile() 串流檔案區段。
+                    if (front.file_fd < 0) {
+                        front.file_fd = ::open(front.file_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+                        if (front.file_fd < 0) {
+                            clear_posix_write_queue(session);
+                            write_error = true;
+                            break;
+                        }
+                    }
+
+                    bool would_block = false;
+                    while (front.file_remaining > 0) {
+                        static constexpr std::uint64_t MAX_SENDFILE_SLICE = 16ULL * 1024ULL * 1024ULL;
+                        const std::uint64_t slice = (front.file_remaining > MAX_SENDFILE_SLICE) ? MAX_SENDFILE_SLICE : front.file_remaining;
+#if defined(HTTPLIB23_PLATFORM_LINUX)
+                        off_t off = static_cast<off_t>(front.file_offset);
+                        const ssize_t sent = ::sendfile(session->socket, front.file_fd, &off, static_cast<std::size_t>(slice));
+                        if (sent > 0) {
+                            front.file_offset += static_cast<std::uint64_t>(sent);
+                            front.file_remaining -= static_cast<std::uint64_t>(sent);
+                            session->touch();
+                        } else if (sent < 0) {
+                            const int err = get_last_socket_error();
+                            if (err == EINTR) continue;
+                            if (err == EAGAIN || err == EWOULDBLOCK) {
+                                would_block = true;
+                                break;
+                            }
+                            clear_posix_write_queue(session);
+                            write_error = true;
+                            break;
+                        } else {
+                            // Unexpected EOF before expected length.
+                            clear_posix_write_queue(session);
+                            write_error = true;
+                            break;
+                        }
+#elif defined(HTTPLIB23_PLATFORM_MACOS)
+                        off_t len = static_cast<off_t>(slice);
+                        const int rc = ::sendfile(front.file_fd, session->socket, static_cast<off_t>(front.file_offset), &len, nullptr, 0);
+                        if (len > 0) {
+                            front.file_offset += static_cast<std::uint64_t>(len);
+                            front.file_remaining -= static_cast<std::uint64_t>(len);
+                            session->touch();
+                        }
+                        if (rc != 0) {
+                            const int err = get_last_socket_error();
+                            if (err == EINTR) continue;
+                            if (err == EAGAIN || err == EWOULDBLOCK) {
+                                would_block = true;
+                                break;
+                            }
+                            clear_posix_write_queue(session);
+                            write_error = true;
+                            break;
+                        } else if (len == 0) {
+                            clear_posix_write_queue(session);
+                            write_error = true;
+                            break;
+                        }
+#else
+                        clear_posix_write_queue(session);
+                        write_error = true;
+                        break;
+#endif
+                    }
+                    if (write_error) break;
+                    if (would_block) {
+                        session->write_in_progress = true;
+                        session->is_writing.store(true, std::memory_order_release);
+                        set_posix_write_interest(session, true);
+                        return;
+                    }
+                } else {
+                    struct iovec iov[2]{};
+                    int iov_cnt = 0;
+                    if (front.header_offset < front.header.size()) {
+                        iov[iov_cnt].iov_base = const_cast<char*>(front.header.data() + front.header_offset);
+                        iov[iov_cnt].iov_len = front.header.size() - front.header_offset;
+                        ++iov_cnt;
+                    }
+                    if (front.body_offset < front.body.size()) {
+                        iov[iov_cnt].iov_base = const_cast<char*>(front.body.data() + front.body_offset);
+                        iov[iov_cnt].iov_len = front.body.size() - front.body_offset;
+                        ++iov_cnt;
+                    }
+                    if (iov_cnt > 0) {
+                        const ssize_t n = ::writev(session->socket, iov, iov_cnt);
+                        if (n > 0) {
+                            advance_posix_chunk(front, static_cast<std::size_t>(n));
+                            session->touch();
+                            if (!front.is_complete()) {
+                                continue;
+                            }
+                        } else if (n < 0) {
+                            const int err = get_last_socket_error();
+                            if (err == EINTR) continue;
+                            if (err == EAGAIN || err == EWOULDBLOCK) {
+                                session->write_in_progress = true;
+                                session->is_writing.store(true, std::memory_order_release);
+                                set_posix_write_interest(session, true);
+                                return;
+                            }
+                            clear_posix_write_queue(session);
+                            write_error = true;
+                            break;
+                        } else {
+                            clear_posix_write_queue(session);
+                            write_error = true;
+                            break;
+                        }
                     }
                 }
-            } else if (n < 0) {
-                const int err = get_last_socket_error();
-                if (err == EINTR) continue;
-                if (err == EAGAIN || err == EWOULDBLOCK) {
-                    if (++eagain_waits > 100 || !wait_socket_writable(sock, 100)) {
-                        return false;
+
+                if (front.is_complete()) {
+                    front.close_file_handle();
+                    const bool close_after = front.close_after;
+                    session->write_queue.pop_front();
+                    if (close_after) {
+                        clear_posix_write_queue(session);
+                        set_posix_write_interest(session, false);
+                        need_close = true;
+                        break;
                     }
-                    continue;
                 }
-                return false;
-            } else {
-                return false;
+            }
+
+            if (!need_close && !write_error) {
+                session->write_in_progress = false;
+                session->is_writing.store(false, std::memory_order_release);
+                set_posix_write_interest(session, false);
             }
         }
+
+        if (need_close) {
+            ::shutdown(session->socket, SHUT_WR);
+            remove_session(session->socket);
+        } else if (write_error) {
+            remove_session(session->socket);
+        }
+    }
+
+    auto enqueue_write_posix(const std::shared_ptr<ConnectionSession>& session, WriteChunk chunk) noexcept -> bool {
+        if (!session || session->closed.load(std::memory_order_acquire)) return false;
+        {
+            std::lock_guard<std::mutex> lock(session->write_mutex);
+            if (session->closed.load(std::memory_order_acquire)) return false;
+            session->write_queue.push_back(std::move(chunk));
+            session->write_in_progress = true;
+            session->is_writing.store(true, std::memory_order_release);
+        }
+        drive_posix_writes(session);
         return true;
     }
 #endif
@@ -608,18 +805,10 @@ private:
         enqueue_write(session, std::move(chunk));
         return true;
 #else
-        bool ok = false;
-        {
-            std::lock_guard<std::mutex> lock(session->write_mutex);
-            if (!session->closed.load(std::memory_order_acquire)) {
-                ok = write_iov_all(session->socket, bytes.data(), bytes.size(), nullptr, 0);
-            }
-        }
-        if (close_after) {
-            ::shutdown(session->socket, SHUT_WR);
-            remove_session(session->socket);
-        }
-        return ok;
+        WriteChunk chunk;
+        chunk.header = std::move(bytes);
+        chunk.close_after = close_after;
+        return enqueue_write_posix(session, std::move(chunk));
 #endif
     }
 
@@ -1264,7 +1453,7 @@ private:
 #else
     void posix_poll_loop() noexcept {
         while (m_running) {
-            m_multiplexer->poll_events(50, [this](socket_t fd, bool is_read, bool /*is_write*/) {
+            m_multiplexer->poll_events(50, [this](socket_t fd, bool is_read, bool is_write, bool is_error) {
                 if (!m_running) return;
 
                 const socket_t listen_fd = m_listen_socket.load(std::memory_order_acquire);
@@ -1288,15 +1477,7 @@ private:
 
                             if (m_limits.max_connections > 0 &&
                                 m_active_connections.load(std::memory_order_acquire) >= m_limits.max_connections) {
-                                static constexpr char RESP_503[] =
-                                    "HTTP/1.1 503 Service Unavailable\r\n"
-                                    "Content-Type: text/plain\r\n"
-                                    "Content-Length: 19\r\n"
-                                    "Connection: close\r\n\r\n"
-                                    "Service Unavailable";
-                                write_iov_all(client_sock, RESP_503, sizeof(RESP_503) - 1, nullptr, 0);
-                                ::shutdown(client_sock, SHUT_WR);
-                                close_socket(client_sock);
+                                write_503_nonblocking(client_sock);
                                 continue;
                             }
 
@@ -1308,34 +1489,48 @@ private:
                                 m_active_connections.fetch_add(1, std::memory_order_acq_rel);
                             }
 
-                            m_multiplexer->add_socket(client_sock);
+                            if (!m_multiplexer->add_socket(client_sock)) {
+                                remove_session(client_sock);
+                            }
                         }
                     }
                 } else {
-                    if (is_read) {
-                        std::shared_ptr<ConnectionSession> session;
-                        {
-                            std::lock_guard<std::mutex> lock(m_session_mutex);
-                            const auto it = m_sessions.find(fd);
-                            if (it != m_sessions.end()) {
-                                session = it->second;
-                            }
+                    std::shared_ptr<ConnectionSession> session;
+                    {
+                        std::lock_guard<std::mutex> lock(m_session_mutex);
+                        const auto it = m_sessions.find(fd);
+                        if (it != m_sessions.end()) {
+                            session = it->second;
                         }
+                    }
+                    if (!session) return;
 
-                        if (!session) return;
+                    if (is_write) {
+                        drive_posix_writes(session);
+                        if (session->closed.load(std::memory_order_acquire)) {
+                            return;
+                        }
+                    }
 
+                    if (is_read && !session->closing_after_write) {
                         char buf[8192];
-                        bool client_closed = false;
+                        bool peer_closed = false;
 
                         while (true) {
                             const ssize_t bytes_read = ::recv(fd, buf, sizeof(buf), 0);
                             if (bytes_read > 0) {
                                 if (!process_read_bytes(session, buf, static_cast<std::size_t>(bytes_read))) {
-                                    client_closed = true;
+                                    // Preserve session if a close_after WriteChunk is still flushing.
+                                    // 若仍有 close_after WriteChunk 待送出，保留連線待寫完後才關閉。
+                                    if (session->is_writing.load(std::memory_order_acquire)) {
+                                        session->closing_after_write = true;
+                                    } else {
+                                        peer_closed = true;
+                                    }
                                     break;
                                 }
                             } else if (bytes_read == 0) {
-                                client_closed = true;
+                                peer_closed = true;
                                 break;
                             } else {
                                 const int err = get_last_socket_error();
@@ -1343,12 +1538,19 @@ private:
                                 if (err == EAGAIN || err == EWOULDBLOCK) {
                                     break;
                                 }
-                                client_closed = true;
+                                peer_closed = true;
                                 break;
                             }
                         }
 
-                        if (client_closed) {
+                        if (peer_closed) {
+                            remove_session(fd);
+                            return;
+                        }
+                    }
+
+                    if (is_error && !session->closed.load(std::memory_order_acquire)) {
+                        if (!session->is_writing.load(std::memory_order_acquire)) {
                             remove_session(fd);
                         }
                     }
@@ -1410,6 +1612,7 @@ private:
 #else
         std::lock_guard<std::mutex> wlock(session->write_mutex);
         if (session->closed.exchange(true, std::memory_order_acq_rel)) return;
+        clear_posix_write_queue(session);
         if (m_multiplexer) {
             m_multiplexer->remove_socket(sock);
         }
@@ -1554,33 +1757,20 @@ private:
         }
         enqueue_write(session, std::move(chunk));
 #else
-        std::string header_buf = res.serialize_headers();
-        std::string body_buf;
+        WriteChunk chunk;
+        chunk.header = res.serialize_headers();
+        chunk.close_after = !keep_alive_override;
         if (!suppress_body) {
             if (res.file.active) {
-                // POSIX fallback reads range into memory; zero-copy sendfile() tracked in Linux Issue #4.
-                std::ifstream ifs(res.file.path, std::ios::binary);
-                if (ifs) {
-                    ifs.seekg(static_cast<std::streamoff>(res.file.offset));
-                    body_buf.resize(static_cast<std::size_t>(res.file.length));
-                    if (res.file.length > 0) {
-                        ifs.read(&body_buf[0], static_cast<std::streamsize>(res.file.length));
-                    }
-                }
+                chunk.is_file = true;
+                chunk.file_path = std::move(res.file.path);
+                chunk.file_offset = res.file.offset;
+                chunk.file_remaining = res.file.length;
             } else {
-                body_buf = std::move(res.body);
+                chunk.body = std::move(res.body);
             }
         }
-        {
-            std::lock_guard<std::mutex> lock(session->write_mutex);
-            if (!session->closed.load(std::memory_order_acquire)) {
-                (void)write_iov_all(session->socket, header_buf.data(), header_buf.size(), body_buf.data(), body_buf.size());
-            }
-        }
-        if (!keep_alive_override) {
-            ::shutdown(session->socket, SHUT_WR);
-            remove_session(session->socket);
-        }
+        (void)enqueue_write_posix(session, std::move(chunk));
 #endif
     }
 

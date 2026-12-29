@@ -73,6 +73,8 @@
     #elif defined(__linux__)
         #define HTTPLIB23_PLATFORM_LINUX
         #include <sys/epoll.h>
+        #include <sys/eventfd.h>
+        #include <sys/sendfile.h>
         #include <poll.h>
         #if __has_include(<linux/io_uring.h>)
             #include <linux/io_uring.h>

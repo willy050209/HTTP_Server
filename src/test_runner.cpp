@@ -1409,6 +1409,120 @@ void test_streaming_and_middlewares() {
     std::println("  -> SSE, WebSocket (RFC 6455) & Middleware tests passed!");
 }
 
+/// <summary>
+/// Issue #3 & #4 test: Large payload (> 3 MB), zero-copy sendfile static file (> 2 MB + Range),
+/// Connection: close non-truncation, and 32-request HTTP/1.1 pipelining.
+/// 大負載（> 3 MB）、零拷貝 sendfile 靜態檔案（> 2 MB 與 Range）、Connection: close 防截斷與 32 請求 Pipelining 測試。
+/// </summary>
+void test_large_payload_sendfile_and_pipelining() {
+    std::println("[TEST] Running Large Payload, sendfile & Pipelining Tests...");
+
+    const std::string large_body(3u * 1024u * 1024u + 137u, 'A');
+    const std::string file_path = "httplib23_large_sendfile.bin";
+    std::string file_data;
+    file_data.resize(2u * 1024u * 1024u + 513u);
+    for (std::size_t i = 0; i < file_data.size(); ++i) {
+        file_data[i] = static_cast<char>('a' + (i % 26u));
+    }
+    {
+        std::ofstream ofs(file_path, std::ios::binary | std::ios::trunc);
+        assert(ofs.is_open());
+        ofs.write(file_data.data(), static_cast<std::streamsize>(file_data.size()));
+    }
+
+    httplib23::Server server;
+    server.enable_docs(false);
+    server.Get("/large-mem").handle([&large_body](const httplib23::Request&, httplib23::Response& res) {
+        res.set_content(large_body, "application/octet-stream");
+    });
+    server.Get("/large-file").handle([&file_path, &file_data](const httplib23::Request& req, httplib23::Response& res) {
+        const std::uint64_t total = static_cast<std::uint64_t>(file_data.size());
+        const auto range_opt = req.get_header_view("Range");
+        if (range_opt.has_value()) {
+            const auto br = httplib23::detail::parse_byte_range(*range_opt, total);
+            if (br.status == httplib23::detail::ByteRange::Status::Ok) {
+                const std::uint64_t len = br.end - br.start + 1u;
+                res.status = 206;
+                res.set_header("Content-Range", "bytes " + std::to_string(br.start) + "-" + std::to_string(br.end) + "/" + std::to_string(total));
+                res.set_file(file_path, "application/octet-stream", br.start, len, total);
+                return;
+            }
+        }
+        res.set_file(file_path, "application/octet-stream", 0u, total, total);
+    });
+    server.Get("/echo/{id}").handle([](const httplib23::Request& req, httplib23::Response& res) {
+        const auto id_opt = req.get_path_param("id");
+        res.set_content(id_opt.has_value() ? *id_opt : std::string(""), "text/plain");
+    });
+
+    const std::uint16_t port = 18091;
+    assert(server.listen("127.0.0.1", port) == true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    // 1. > 3 MB body with Connection: close (must NOT be truncated)
+    {
+        const std::string resp = raw_http_exchange(port,
+            "GET /large-mem HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        const std::size_t sep = resp.find("\r\n\r\n");
+        assert(sep != std::string::npos);
+        assert(resp.substr(0, sep).find("200 OK") != std::string::npos);
+        const std::string body = resp.substr(sep + 4u);
+        assert(body.size() == large_body.size());
+        assert(body == large_body);
+    }
+
+    // 2. > 2 MB static file via sendfile / TransmitFile with Connection: close
+    {
+        const std::string resp = raw_http_exchange(port,
+            "GET /large-file HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        const std::size_t sep = resp.find("\r\n\r\n");
+        assert(sep != std::string::npos);
+        assert(resp.substr(0, sep).find("200 OK") != std::string::npos);
+        const std::string body = resp.substr(sep + 4u);
+        assert(body.size() == file_data.size());
+        assert(body == file_data);
+    }
+
+    // 3. Large Range request (512 KB slice from middle of > 2 MB file)
+    {
+        const std::uint64_t rstart = 700000u;
+        const std::uint64_t rend = rstart + 512u * 1024u - 1u;
+        const std::string req = "GET /large-file HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=" +
+            std::to_string(rstart) + "-" + std::to_string(rend) + "\r\nConnection: close\r\n\r\n";
+        const std::string resp = raw_http_exchange(port, req);
+        const std::size_t sep = resp.find("\r\n\r\n");
+        assert(sep != std::string::npos);
+        assert(resp.substr(0, sep).find("206 Partial Content") != std::string::npos);
+        const std::string body = resp.substr(sep + 4u);
+        assert(body.size() == static_cast<std::size_t>(rend - rstart + 1u));
+        assert(body == file_data.substr(static_cast<std::size_t>(rstart), body.size()));
+    }
+
+    // 4. 32 back-to-back pipelined requests on a single socket
+    {
+        std::string batch;
+        for (std::int32_t i = 0; i < 32; ++i) {
+            batch += "GET /echo/" + std::to_string(i) + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: " +
+                (i == 31 ? "close" : "keep-alive") + "\r\n\r\n";
+        }
+        const std::string raw = raw_http_exchange(port, batch);
+        std::size_t pos = 0;
+        for (std::int32_t i = 0; i < 32; ++i) {
+            const std::size_t sep = raw.find("\r\n\r\n", pos);
+            assert(sep != std::string::npos);
+            const std::string expected = std::to_string(i);
+            const std::size_t body_start = sep + 4u;
+            assert(body_start + expected.size() <= raw.size());
+            assert(raw.substr(body_start, expected.size()) == expected);
+            pos = body_start + expected.size();
+        }
+    }
+
+    server.stop();
+    std::remove(file_path.c_str());
+    std::println("  -> Large Payload, sendfile & Pipelining tests passed!");
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::cout << std::unitbuf;
@@ -1429,6 +1543,7 @@ int main() {
     test_http11_semantics();
     test_client_pool_and_ipv6();
     test_streaming_and_middlewares();
+    test_large_payload_sendfile_and_pipelining();
 
     std::println("\n[ALL TESTS PASSED SUCCESSFULLY!]\n");
 
