@@ -3594,6 +3594,538 @@ struct DocOptions {
 } // namespace httplib23
 // <<< END MODULE: src/detail/multiplexer.hpp
 
+// >>> BEGIN MODULE: src/detail/io_uring_proactor.hpp
+// filepath: src/detail/io_uring_proactor.hpp
+/**
+ * @file io_uring_proactor.hpp
+ * @brief Zero-dependency Linux io_uring Proactor engine featuring multishot accept,
+ *        provided buffer ring (with legacy IORING_OP_PROVIDE_BUFFERS and per-session fallbacks),
+ *        async send/writev, eventfd wakeup, and IORING_ENTER_GETEVENTS blocking wait.
+ *        零外部相依之 Linux io_uring Proactor 引擎，支援 multishot accept、Provided Buffer Ring
+ *        （含舊核心回退機制）、非同步 send/writev、eventfd 喚醒與 IORING_ENTER_GETEVENTS 阻塞等待。
+ */
+
+
+#if defined(HTTPLIB23_PLATFORM_LINUX) && HTTPLIB23_HAS_IO_URING && defined(HTTPLIB23_USE_IO_URING)
+
+namespace httplib23 {
+namespace detail {
+
+/// <summary>
+/// Per-reactor zero-dependency Linux io_uring Proactor ring wrapper.
+/// 單一 Reactor 獨佔之零外部相依 Linux io_uring Proactor 環形佇列封裝。
+/// </summary>
+class IoUringProactor final {
+public:
+    enum class OpTag : std::uint8_t {
+        Wake         = 1,
+        Accept       = 2,
+        Recv         = 3,
+        Send         = 4,
+        Timeout      = 5,
+        PollSendfile = 6,
+        ProvideBufs  = 7,
+        Cancel       = 8
+    };
+
+    enum class BufMode : std::uint8_t {
+        None       = 0,
+        PBufRing   = 1,
+        ProvideOps = 2
+    };
+
+    static constexpr std::uint32_t QUEUE_DEPTH = 512u;
+    static constexpr std::uint16_t PBUF_COUNT  = 128u;
+    static constexpr std::uint32_t PBUF_SIZE   = 8192u;
+    static constexpr std::uint16_t PBUF_BGID   = 1u;
+
+    struct Completion {
+        OpTag tag{OpTag::Wake};
+        std::uint32_t conn_id{0};
+        std::uint32_t aux{0};
+        std::int32_t res{0};
+        std::uint32_t flags{0};
+    };
+
+private:
+    // Kernel ABI structs matching Linux 5.19+ io_uring_buf / io_uring_buf_reg.
+    // 與 Linux 5.19+ 核心 ABI 相容之 io_uring_buf / io_uring_buf_reg 結構定義。
+    struct RawBufEntry {
+        std::uint64_t addr{0};
+        std::uint32_t len{0};
+        std::uint16_t bid{0};
+        std::uint16_t resv{0};
+    };
+
+    struct RawBufReg {
+        std::uint64_t ring_addr{0};
+        std::uint32_t ring_entries{0};
+        std::uint16_t bgid{0};
+        std::uint16_t flags{0};
+        std::uint64_t resv[3]{};
+    };
+
+    struct RawKernelTimespec {
+        std::int64_t tv_sec{0};
+        std::int64_t tv_nsec{0};
+    };
+
+    static constexpr unsigned RAW_REGISTER_PBUF_RING   = 22u;
+    static constexpr unsigned RAW_UNREGISTER_PBUF_RING = 23u;
+
+    int m_ring_fd{-1};
+    int m_wake_fd{-1};
+    bool m_valid{false};
+
+    void* m_sq_ptr{nullptr};
+    void* m_cq_ptr{nullptr};
+    struct io_uring_sqe* m_sqes{nullptr};
+    struct io_uring_cqe* m_cqes{nullptr};
+    std::size_t m_sq_size{0};
+    std::size_t m_cq_size{0};
+    std::size_t m_sqes_size{0};
+
+    std::uint32_t* m_sq_khead{nullptr};
+    std::uint32_t* m_sq_ktail{nullptr};
+    std::uint32_t* m_sq_flags{nullptr};
+    std::uint32_t* m_sq_array{nullptr};
+    std::uint32_t* m_cq_khead{nullptr};
+    std::uint32_t* m_cq_ktail{nullptr};
+    std::uint32_t m_sq_mask{0};
+    std::uint32_t m_cq_mask{0};
+    std::uint32_t m_pending_sqes{0};
+
+    // Provided buffer pool and optional kernel buffer ring (Linux 5.19+).
+    // 提供給核心 IORING_OP_RECV 使用之緩衝區池與環形註冊表。
+    BufMode m_buf_mode{BufMode::None};
+    void* m_pbuf_ring_ptr{nullptr};
+    std::size_t m_pbuf_ring_size{0};
+    std::uint16_t* m_pbuf_tail_ptr{nullptr};
+    RawBufEntry* m_pbuf_entries{nullptr};
+    std::uint16_t m_pbuf_local_tail{0};
+    std::vector<char> m_pbuf_storage{};
+
+    std::uint64_t m_wake_read_buf{0};
+    bool m_wake_armed{false};
+    bool m_accept_armed{false};
+    bool m_multishot_accept{true};
+    bool m_timeout_armed{false};
+    RawKernelTimespec m_timeout_ts{};
+    sockaddr_storage m_accept_addr{};
+    socklen_t m_accept_addr_len{static_cast<socklen_t>(sizeof(sockaddr_storage))};
+
+    static auto sys_setup(const unsigned entries, struct io_uring_params* p) noexcept -> int {
+#if defined(__NR_io_uring_setup)
+        return static_cast<int>(::syscall(__NR_io_uring_setup, entries, p));
+#else
+        (void)entries; (void)p; return -1;
+#endif
+    }
+
+    static auto sys_enter(const int fd, const unsigned to_submit, const unsigned min_complete, const unsigned flags) noexcept -> int {
+#if defined(__NR_io_uring_enter)
+        return static_cast<int>(::syscall(__NR_io_uring_enter, fd, to_submit, min_complete, flags, nullptr, 0));
+#else
+        (void)fd; (void)to_submit; (void)min_complete; (void)flags; return -1;
+#endif
+    }
+
+    static auto sys_register(const int fd, const unsigned opcode, void* arg, const unsigned nr_args) noexcept -> int {
+#if defined(__NR_io_uring_register)
+        return static_cast<int>(::syscall(__NR_io_uring_register, fd, opcode, arg, nr_args));
+#else
+        (void)fd; (void)opcode; (void)arg; (void)nr_args; return -1;
+#endif
+    }
+
+    auto acquire_sqe() noexcept -> struct io_uring_sqe* {
+        if (!m_valid) return nullptr;
+        const std::uint32_t head = __atomic_load_n(m_sq_khead, __ATOMIC_ACQUIRE);
+        const std::uint32_t tail = *m_sq_ktail;
+        if ((tail - head) > m_sq_mask) {
+            // SQ ring full: flush pending SQEs to kernel first.
+            // SQ 佇列已滿：先向核心送出待提交項目。
+            flush_sqes();
+            const std::uint32_t head2 = __atomic_load_n(m_sq_khead, __ATOMIC_ACQUIRE);
+            if ((*m_sq_ktail - head2) > m_sq_mask) {
+                return nullptr;
+            }
+        }
+        const std::uint32_t idx = (*m_sq_ktail) & m_sq_mask;
+        m_sq_array[idx] = idx;
+        struct io_uring_sqe* sqe = &m_sqes[idx];
+        std::memset(sqe, 0, sizeof(*sqe));
+        ++(*m_sq_ktail);
+        ++m_pending_sqes;
+        return sqe;
+    }
+
+    auto init_buffer_ring() noexcept -> void {
+        const std::size_t total_bytes = static_cast<std::size_t>(PBUF_COUNT) * static_cast<std::size_t>(PBUF_SIZE);
+        m_pbuf_storage.resize(total_bytes);
+
+        // Tier 1: Try modern IORING_REGISTER_PBUF_RING (Linux 5.19+).
+        // 第 1 層：嘗試現代 IORING_REGISTER_PBUF_RING（Linux 5.19+）。
+        const std::size_t ring_bytes = static_cast<std::size_t>(PBUF_COUNT) * sizeof(RawBufEntry);
+        void* ring_mem = ::mmap(nullptr, ring_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (ring_mem != MAP_FAILED) {
+            RawBufReg reg{};
+            reg.ring_addr = reinterpret_cast<std::uint64_t>(ring_mem);
+            reg.ring_entries = static_cast<std::uint32_t>(PBUF_COUNT);
+            reg.bgid = PBUF_BGID;
+            reg.flags = 0;
+
+            if (sys_register(m_ring_fd, RAW_REGISTER_PBUF_RING, &reg, 1u) == 0) {
+                m_pbuf_ring_ptr = ring_mem;
+                m_pbuf_ring_size = ring_bytes;
+                m_pbuf_entries = reinterpret_cast<RawBufEntry*>(ring_mem);
+                // tail sits at byte offset 14 of io_uring_buf_ring (overlaid with entry[0].resv).
+                m_pbuf_tail_ptr = reinterpret_cast<std::uint16_t*>(static_cast<char*>(ring_mem) + 14u);
+                m_pbuf_local_tail = 0u;
+                for (std::uint16_t i = 0; i < PBUF_COUNT; ++i) {
+                    RawBufEntry& e = m_pbuf_entries[i];
+                    e.addr = reinterpret_cast<std::uint64_t>(m_pbuf_storage.data() + static_cast<std::size_t>(i) * PBUF_SIZE);
+                    e.len = PBUF_SIZE;
+                    e.bid = i;
+                }
+                m_pbuf_local_tail = PBUF_COUNT;
+                std::atomic_thread_fence(std::memory_order_release);
+                __atomic_store_n(m_pbuf_tail_ptr, m_pbuf_local_tail, __ATOMIC_RELEASE);
+                m_buf_mode = BufMode::PBufRing;
+                return;
+            }
+            ::munmap(ring_mem, ring_bytes);
+        }
+
+        // Tier 2: Fallback to legacy IORING_OP_PROVIDE_BUFFERS (Linux 5.7+).
+        // 第 2 層：回退至舊核心 IORING_OP_PROVIDE_BUFFERS（Linux 5.7+）。
+        struct io_uring_sqe* sqe = acquire_sqe();
+        if (sqe) {
+            sqe->opcode = IORING_OP_PROVIDE_BUFFERS;
+            sqe->fd = static_cast<std::int32_t>(PBUF_COUNT);
+            sqe->addr = reinterpret_cast<std::uint64_t>(m_pbuf_storage.data());
+            sqe->len = PBUF_SIZE;
+            sqe->off = 0u;
+            sqe->buf_group = PBUF_BGID;
+            sqe->user_data = pack_user_data(OpTag::ProvideBufs, 0u, 0u);
+            flush_sqes();
+            m_buf_mode = BufMode::ProvideOps;
+        }
+    }
+
+public:
+    static auto pack_user_data(const OpTag tag, const std::uint32_t conn_id, const std::uint32_t aux = 0u) noexcept -> std::uint64_t {
+        return (static_cast<std::uint64_t>(tag) << 56u) |
+               (static_cast<std::uint64_t>(aux & 0xFFFFFFu) << 32u) |
+               static_cast<std::uint64_t>(conn_id);
+    }
+
+    static auto unpack_cqe(const struct io_uring_cqe& cqe) noexcept -> Completion {
+        Completion out{};
+        out.tag = static_cast<OpTag>((cqe.user_data >> 56u) & 0xFFu);
+        out.aux = static_cast<std::uint32_t>((cqe.user_data >> 32u) & 0xFFFFFFu);
+        out.conn_id = static_cast<std::uint32_t>(cqe.user_data & 0xFFFFFFFFu);
+        out.res = cqe.res;
+        out.flags = cqe.flags;
+        return out;
+    }
+
+    IoUringProactor() noexcept {
+        struct io_uring_params params{};
+        m_ring_fd = sys_setup(QUEUE_DEPTH, &params);
+        if (m_ring_fd < 0) return;
+
+        m_sq_mask = params.sq_entries - 1u;
+        m_cq_mask = params.cq_entries - 1u;
+        m_sq_size = params.sq_off.array + static_cast<std::size_t>(params.sq_entries) * sizeof(__u32);
+        m_cq_size = params.cq_off.cqes + static_cast<std::size_t>(params.cq_entries) * sizeof(struct io_uring_cqe);
+        m_sqes_size = static_cast<std::size_t>(params.sq_entries) * sizeof(struct io_uring_sqe);
+
+        m_sq_ptr = ::mmap(nullptr, m_sq_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, m_ring_fd, IORING_OFF_SQ_RING);
+        m_cq_ptr = ::mmap(nullptr, m_cq_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, m_ring_fd, IORING_OFF_CQ_RING);
+        m_sqes = reinterpret_cast<struct io_uring_sqe*>(
+            ::mmap(nullptr, m_sqes_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, m_ring_fd, IORING_OFF_SQES));
+
+        if (m_sq_ptr == MAP_FAILED || m_cq_ptr == MAP_FAILED || m_sqes == MAP_FAILED) {
+            cleanup();
+            return;
+        }
+
+        m_sq_khead = reinterpret_cast<std::uint32_t*>(static_cast<char*>(m_sq_ptr) + params.sq_off.head);
+        m_sq_ktail = reinterpret_cast<std::uint32_t*>(static_cast<char*>(m_sq_ptr) + params.sq_off.tail);
+        m_sq_flags = reinterpret_cast<std::uint32_t*>(static_cast<char*>(m_sq_ptr) + params.sq_off.flags);
+        m_sq_array = reinterpret_cast<std::uint32_t*>(static_cast<char*>(m_sq_ptr) + params.sq_off.array);
+        m_cq_khead = reinterpret_cast<std::uint32_t*>(static_cast<char*>(m_cq_ptr) + params.cq_off.head);
+        m_cq_ktail = reinterpret_cast<std::uint32_t*>(static_cast<char*>(m_cq_ptr) + params.cq_off.tail);
+        m_cqes = reinterpret_cast<struct io_uring_cqe*>(static_cast<char*>(m_cq_ptr) + params.cq_off.cqes);
+
+        m_wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (m_wake_fd < 0) {
+            cleanup();
+            return;
+        }
+
+        m_valid = true;
+        init_buffer_ring();
+        (void)arm_wake();
+    }
+
+    ~IoUringProactor() {
+        cleanup();
+    }
+
+    IoUringProactor(const IoUringProactor&) = delete;
+    auto operator=(const IoUringProactor&) -> IoUringProactor& = delete;
+
+    auto cleanup() noexcept -> void {
+        if (m_pbuf_ring_ptr && m_pbuf_ring_ptr != MAP_FAILED) {
+            RawBufReg reg{};
+            reg.bgid = PBUF_BGID;
+            (void)sys_register(m_ring_fd, RAW_UNREGISTER_PBUF_RING, &reg, 1u);
+            ::munmap(m_pbuf_ring_ptr, m_pbuf_ring_size);
+            m_pbuf_ring_ptr = nullptr;
+        }
+        if (m_sq_ptr && m_sq_ptr != MAP_FAILED) {
+            ::munmap(m_sq_ptr, m_sq_size);
+            m_sq_ptr = nullptr;
+        }
+        if (m_cq_ptr && m_cq_ptr != MAP_FAILED) {
+            ::munmap(m_cq_ptr, m_cq_size);
+            m_cq_ptr = nullptr;
+        }
+        if (m_sqes && m_sqes != MAP_FAILED) {
+            ::munmap(m_sqes, m_sqes_size);
+            m_sqes = nullptr;
+        }
+        if (m_wake_fd >= 0) {
+            ::close(m_wake_fd);
+            m_wake_fd = -1;
+        }
+        if (m_ring_fd >= 0) {
+            ::close(m_ring_fd);
+            m_ring_fd = -1;
+        }
+        m_valid = false;
+    }
+
+    COMPAT_NODISCARD auto is_valid() const noexcept -> bool { return m_valid; }
+    COMPAT_NODISCARD auto buf_mode() const noexcept -> BufMode { return m_buf_mode; }
+    auto disable_provided_buffers() noexcept -> void { m_buf_mode = BufMode::None; }
+    auto disable_multishot_accept() noexcept -> void { m_multishot_accept = false; }
+    COMPAT_NODISCARD auto accept_armed() const noexcept -> bool { return m_accept_armed; }
+    auto mark_accept_disarmed() noexcept -> void { m_accept_armed = false; }
+    auto mark_wake_disarmed() noexcept -> void { m_wake_armed = false; }
+    auto mark_timeout_disarmed() noexcept -> void { m_timeout_armed = false; }
+
+    COMPAT_NODISCARD auto buffer_ptr(const std::uint16_t bid) const noexcept -> const char* {
+        if (bid >= PBUF_COUNT) return nullptr;
+        return m_pbuf_storage.data() + static_cast<std::size_t>(bid) * PBUF_SIZE;
+    }
+
+    auto recycle_buffer(const std::uint16_t bid) noexcept -> void {
+        if (bid >= PBUF_COUNT) return;
+        if (m_buf_mode == BufMode::PBufRing && m_pbuf_entries && m_pbuf_tail_ptr) {
+            const std::uint16_t idx = static_cast<std::uint16_t>(m_pbuf_local_tail & (PBUF_COUNT - 1u));
+            RawBufEntry& e = m_pbuf_entries[idx];
+            e.addr = reinterpret_cast<std::uint64_t>(m_pbuf_storage.data() + static_cast<std::size_t>(bid) * PBUF_SIZE);
+            e.len = PBUF_SIZE;
+            e.bid = bid;
+            ++m_pbuf_local_tail;
+            __atomic_store_n(m_pbuf_tail_ptr, m_pbuf_local_tail, __ATOMIC_RELEASE);
+        } else if (m_buf_mode == BufMode::ProvideOps) {
+            struct io_uring_sqe* sqe = acquire_sqe();
+            if (sqe) {
+                sqe->opcode = IORING_OP_PROVIDE_BUFFERS;
+                sqe->fd = 1;
+                sqe->addr = reinterpret_cast<std::uint64_t>(m_pbuf_storage.data() + static_cast<std::size_t>(bid) * PBUF_SIZE);
+                sqe->len = PBUF_SIZE;
+                sqe->off = static_cast<std::uint64_t>(bid);
+                sqe->buf_group = PBUF_BGID;
+                sqe->user_data = pack_user_data(OpTag::ProvideBufs, 0u, bid);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Thread-safe wakeup triggered by cross-thread writers or server shutdown.
+    /// 由跨執行緒寫入者或伺服器關閉程序觸發之執行緒安全喚醒訊號。
+    /// </summary>
+    auto wake() noexcept -> void {
+        if (m_wake_fd < 0) return;
+        const std::uint64_t one = 1ULL;
+        const ssize_t rc = ::write(m_wake_fd, &one, sizeof(one));
+        (void)rc;
+    }
+
+    auto arm_wake() noexcept -> bool {
+        if (m_wake_armed || m_wake_fd < 0) return true;
+        struct io_uring_sqe* sqe = acquire_sqe();
+        if (!sqe) return false;
+        sqe->opcode = IORING_OP_READ;
+        sqe->fd = m_wake_fd;
+        sqe->addr = reinterpret_cast<std::uint64_t>(&m_wake_read_buf);
+        sqe->len = sizeof(m_wake_read_buf);
+        sqe->user_data = pack_user_data(OpTag::Wake, 0u);
+        m_wake_armed = true;
+        return true;
+    }
+
+    auto submit_accept(const socket_t listen_fd) noexcept -> bool {
+        if (m_accept_armed || listen_fd == invalid_socket) return true;
+        struct io_uring_sqe* sqe = acquire_sqe();
+        if (!sqe) return false;
+        sqe->opcode = IORING_OP_ACCEPT;
+        sqe->fd = listen_fd;
+#if defined(IORING_ACCEPT_MULTISHOT)
+        if (m_multishot_accept) {
+            sqe->ioprio = IORING_ACCEPT_MULTISHOT;
+            sqe->addr = 0u;
+            sqe->addr2 = 0u;
+        } else {
+            m_accept_addr_len = static_cast<socklen_t>(sizeof(sockaddr_storage));
+            sqe->addr = reinterpret_cast<std::uint64_t>(&m_accept_addr);
+            sqe->addr2 = reinterpret_cast<std::uint64_t>(&m_accept_addr_len);
+        }
+#else
+        m_accept_addr_len = static_cast<socklen_t>(sizeof(sockaddr_storage));
+        sqe->addr = reinterpret_cast<std::uint64_t>(&m_accept_addr);
+        sqe->addr2 = reinterpret_cast<std::uint64_t>(&m_accept_addr_len);
+#endif
+#if defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
+        sqe->accept_flags = static_cast<std::uint32_t>(SOCK_NONBLOCK | SOCK_CLOEXEC);
+#endif
+        sqe->user_data = pack_user_data(OpTag::Accept, 0u);
+        m_accept_armed = true;
+        return true;
+    }
+
+    auto submit_recv_pbuf(const socket_t sock, const std::uint32_t conn_id) noexcept -> bool {
+        struct io_uring_sqe* sqe = acquire_sqe();
+        if (!sqe) return false;
+        sqe->opcode = IORING_OP_RECV;
+        sqe->fd = sock;
+        sqe->flags = IOSQE_BUFFER_SELECT;
+        sqe->len = PBUF_SIZE;
+        sqe->buf_group = PBUF_BGID;
+        sqe->user_data = pack_user_data(OpTag::Recv, conn_id, 1u);
+        return true;
+    }
+
+    auto submit_recv_buf(const socket_t sock, const std::uint32_t conn_id, char* buf, const std::size_t len) noexcept -> bool {
+        struct io_uring_sqe* sqe = acquire_sqe();
+        if (!sqe) return false;
+        sqe->opcode = IORING_OP_RECV;
+        sqe->fd = sock;
+        sqe->addr = reinterpret_cast<std::uint64_t>(buf);
+        sqe->len = static_cast<std::uint32_t>(len);
+        sqe->user_data = pack_user_data(OpTag::Recv, conn_id, 0u);
+        return true;
+    }
+
+    auto submit_send(const socket_t sock, const std::uint32_t conn_id, const char* data, const std::size_t len) noexcept -> bool {
+        struct io_uring_sqe* sqe = acquire_sqe();
+        if (!sqe) return false;
+        sqe->opcode = IORING_OP_SEND;
+        sqe->fd = sock;
+        sqe->addr = reinterpret_cast<std::uint64_t>(data);
+        sqe->len = static_cast<std::uint32_t>(len);
+        sqe->msg_flags = MSG_NOSIGNAL;
+        sqe->user_data = pack_user_data(OpTag::Send, conn_id);
+        return true;
+    }
+
+    auto submit_writev(const socket_t sock, const std::uint32_t conn_id, const struct iovec* iov, const std::uint32_t count) noexcept -> bool {
+        struct io_uring_sqe* sqe = acquire_sqe();
+        if (!sqe) return false;
+        sqe->opcode = IORING_OP_WRITEV;
+        sqe->fd = sock;
+        sqe->addr = reinterpret_cast<std::uint64_t>(iov);
+        sqe->len = count;
+        sqe->user_data = pack_user_data(OpTag::Send, conn_id);
+        return true;
+    }
+
+    auto submit_poll_sendfile(const socket_t sock, const std::uint32_t conn_id) noexcept -> bool {
+        struct io_uring_sqe* sqe = acquire_sqe();
+        if (!sqe) return false;
+        sqe->opcode = IORING_OP_POLL_ADD;
+        sqe->fd = sock;
+        sqe->poll_events = POLLOUT;
+        sqe->user_data = pack_user_data(OpTag::PollSendfile, conn_id);
+        return true;
+    }
+
+    auto submit_timeout(const std::int32_t timeout_ms) noexcept -> void {
+        if (m_timeout_armed || timeout_ms <= 0) return;
+        struct io_uring_sqe* sqe = acquire_sqe();
+        if (!sqe) return;
+        m_timeout_ts.tv_sec = timeout_ms / 1000;
+        m_timeout_ts.tv_nsec = static_cast<std::int64_t>(timeout_ms % 1000) * 1000000LL;
+        sqe->opcode = IORING_OP_TIMEOUT;
+        sqe->addr = reinterpret_cast<std::uint64_t>(&m_timeout_ts);
+        sqe->len = 1u;
+        sqe->user_data = pack_user_data(OpTag::Timeout, 0u);
+        m_timeout_armed = true;
+    }
+
+    auto cancel_by_user_data(const std::uint64_t target_ud) noexcept -> void {
+        struct io_uring_sqe* sqe = acquire_sqe();
+        if (!sqe) return;
+        sqe->opcode = IORING_OP_ASYNC_CANCEL;
+        sqe->addr = target_ud;
+        sqe->user_data = pack_user_data(OpTag::Cancel, 0u);
+    }
+
+    auto flush_sqes() noexcept -> void {
+        if (m_pending_sqes == 0u || !m_valid) return;
+        const std::uint32_t n = m_pending_sqes;
+        m_pending_sqes = 0u;
+        std::atomic_thread_fence(std::memory_order_release);
+        (void)sys_enter(m_ring_fd, n, 0u, 0u);
+    }
+
+    /// <summary>
+    /// Submits pending SQEs and waits in the kernel via IORING_ENTER_GETEVENTS (zero sleep polling).
+    /// 提交待處理之 SQE 並透過 IORING_ENTER_GETEVENTS 於核心阻塞等待完成事件（零 sleep 輪詢）。
+    /// </summary>
+    auto submit_and_wait(const std::int32_t timeout_ms, std::vector<Completion>& out_cqes) noexcept -> void {
+        out_cqes.clear();
+        if (!m_valid) return;
+
+        // First drain any already-ready CQEs without blocking.
+        drain_cqes(out_cqes);
+        if (!out_cqes.empty()) {
+            flush_sqes();
+            return;
+        }
+
+        submit_timeout(timeout_ms);
+        const std::uint32_t to_submit = m_pending_sqes;
+        m_pending_sqes = 0u;
+        std::atomic_thread_fence(std::memory_order_release);
+        (void)sys_enter(m_ring_fd, to_submit, 1u, IORING_ENTER_GETEVENTS);
+        drain_cqes(out_cqes);
+    }
+
+private:
+    auto drain_cqes(std::vector<Completion>& out_cqes) noexcept -> void {
+        std::uint32_t head = __atomic_load_n(m_cq_khead, __ATOMIC_RELAXED);
+        const std::uint32_t tail = __atomic_load_n(m_cq_ktail, __ATOMIC_ACQUIRE);
+        while (head != tail) {
+            const struct io_uring_cqe& cqe = m_cqes[head & m_cq_mask];
+            out_cqes.push_back(unpack_cqe(cqe));
+            ++head;
+        }
+        __atomic_store_n(m_cq_khead, head, __ATOMIC_RELEASE);
+    }
+};
+
+} // namespace detail
+} // namespace httplib23
+
+#endif // HTTPLIB23_PLATFORM_LINUX && HTTPLIB23_HAS_IO_URING && HTTPLIB23_USE_IO_URING
+// <<< END MODULE: src/detail/io_uring_proactor.hpp
+
 // >>> BEGIN MODULE: src/detail/thread_pool.hpp
 // filepath: src/detail/thread_pool.hpp
 /**
@@ -4123,6 +4655,14 @@ struct ConnectionSession {
     bool skip_iocp_on_success{false};
 #else
     bool write_interest{false};
+#if defined(HTTPLIB23_PLATFORM_LINUX) && HTTPLIB23_HAS_IO_URING && defined(HTTPLIB23_USE_IO_URING)
+    std::uint32_t uring_conn_id{0};
+    bool uring_recv_in_flight{false};
+    bool uring_send_in_flight{false};
+    bool uring_poll_sendfile{false};
+    struct iovec uring_iov[2]{};
+    std::string uring_fallback_rx{};
+#endif
 #endif
 
     /// <summary>
@@ -4168,6 +4708,17 @@ struct ConnectionSession {
         write_io.owner.reset();
 #else
         write_interest = false;
+#if defined(HTTPLIB23_PLATFORM_LINUX) && HTTPLIB23_HAS_IO_URING && defined(HTTPLIB23_USE_IO_URING)
+        uring_conn_id = 0;
+        uring_recv_in_flight = false;
+        uring_send_in_flight = false;
+        uring_poll_sendfile = false;
+        uring_iov[0].iov_base = nullptr;
+        uring_iov[0].iov_len = 0;
+        uring_iov[1].iov_base = nullptr;
+        uring_iov[1].iov_len = 0;
+        uring_fallback_rx.clear();
+#endif
 #endif
         touch();
     }
@@ -4321,6 +4872,11 @@ private:
         socket_t listen_fd{invalid_socket};
         bool listen_registered{false};
         std::unique_ptr<detail::IOMultiplexer> multiplexer{};
+#if defined(HTTPLIB23_PLATFORM_LINUX) && HTTPLIB23_HAS_IO_URING && defined(HTTPLIB23_USE_IO_URING)
+        std::unique_ptr<detail::IoUringProactor> uring{};
+        std::unordered_map<std::uint32_t, std::shared_ptr<ConnectionSession>> uring_conns{};
+        std::uint32_t next_conn_id{1u};
+#endif
         std::unordered_map<socket_t, std::shared_ptr<ConnectionSession>> sessions{};
         std::mutex inbox_mutex{};
         std::vector<PendingAccept> pending_accepts{};
@@ -4330,6 +4886,18 @@ private:
         std::atomic<std::size_t> pending_cross_writes{0};
         std::int64_t last_watchdog_ms{0};
         std::thread thread{};
+
+        auto wake() noexcept -> void {
+#if defined(HTTPLIB23_PLATFORM_LINUX) && HTTPLIB23_HAS_IO_URING && defined(HTTPLIB23_USE_IO_URING)
+            if (uring && uring->is_valid()) {
+                uring->wake();
+                return;
+            }
+#endif
+            if (multiplexer) {
+                multiplexer->wake();
+            }
+        }
     };
 
     std::vector<std::unique_ptr<PosixReactor>> m_reactors{};
@@ -4697,16 +5265,23 @@ public:
         for (std::size_t i = 0; i < num_reactors; ++i) {
             auto r = std::make_unique<PosixReactor>();
             r->id = i;
+            bool using_uring_proactor = false;
 #if defined(HTTPLIB23_PLATFORM_LINUX)
 #if HTTPLIB23_HAS_IO_URING && defined(HTTPLIB23_USE_IO_URING)
-            r->multiplexer = std::make_unique<detail::IoUringMultiplexer>();
+            r->uring = std::make_unique<detail::IoUringProactor>();
+            if (r->uring && r->uring->is_valid()) {
+                using_uring_proactor = true;
+            } else {
+                r->uring.reset();
+                r->multiplexer = std::make_unique<detail::EpollMultiplexer>();
+            }
 #else
             r->multiplexer = std::make_unique<detail::EpollMultiplexer>();
 #endif
 #elif defined(HTTPLIB23_PLATFORM_MACOS)
             r->multiplexer = std::make_unique<detail::KqueueMultiplexer>();
 #endif
-            if (!r->multiplexer) {
+            if (!using_uring_proactor && !r->multiplexer) {
                 for (const socket_t fd : listen_fds) close_socket(fd);
                 for (auto& existing : m_reactors) {
                     if (existing->listen_fd != invalid_socket) close_socket(existing->listen_fd);
@@ -4716,7 +5291,7 @@ public:
             }
             if (i < listen_fds.size()) {
                 r->listen_fd = listen_fds[i];
-                if (!r->multiplexer->add_socket(r->listen_fd)) {
+                if (!using_uring_proactor && !r->multiplexer->add_socket(r->listen_fd)) {
                     for (std::size_t j = i; j < listen_fds.size(); ++j) close_socket(listen_fds[j]);
                     for (auto& existing : m_reactors) {
                         if (existing->listen_fd != invalid_socket) close_socket(existing->listen_fd);
@@ -4736,6 +5311,12 @@ public:
 
         for (std::size_t i = 0; i < m_reactors.size(); ++i) {
             PosixReactor* r_ptr = m_reactors[i].get();
+#if defined(HTTPLIB23_PLATFORM_LINUX) && HTTPLIB23_HAS_IO_URING && defined(HTTPLIB23_USE_IO_URING)
+            if (r_ptr->uring && r_ptr->uring->is_valid()) {
+                r_ptr->thread = std::thread([this, r_ptr]() { posix_uring_reactor_loop(*r_ptr); });
+                continue;
+            }
+#endif
             r_ptr->thread = std::thread([this, r_ptr]() { posix_reactor_loop(*r_ptr); });
         }
         return true;
@@ -4760,8 +5341,8 @@ public:
         }
 #else
         for (auto& r : m_reactors) {
-            if (r && r->multiplexer) {
-                r->multiplexer->wake();
+            if (r) {
+                r->wake();
             }
         }
 #endif
@@ -4809,8 +5390,8 @@ public:
 
 #if !defined(HTTPLIB23_PLATFORM_WINDOWS)
         for (auto& r : m_reactors) {
-            if (r && r->multiplexer) {
-                r->multiplexer->wake();
+            if (r) {
+                r->wake();
             }
         }
         // Stop worker pool after signaling stop so no SSE handler queues onto dead reactors.
@@ -4830,6 +5411,10 @@ public:
             for (const socket_t sock : socks) {
                 remove_session_on_reactor(*r, sock);
             }
+#if defined(HTTPLIB23_PLATFORM_LINUX) && HTTPLIB23_HAS_IO_URING && defined(HTTPLIB23_USE_IO_URING)
+            r->uring_conns.clear();
+            r->uring.reset();
+#endif
             {
                 std::lock_guard<std::mutex> lock(r->inbox_mutex);
                 for (const auto& pa : r->pending_accepts) {
@@ -5246,6 +5831,12 @@ private:
                 session->write_in_progress = true;
                 set_session_writing(reactor, session, true);
             }
+#if defined(HTTPLIB23_PLATFORM_LINUX) && HTTPLIB23_HAS_IO_URING && defined(HTTPLIB23_USE_IO_URING)
+            if (reactor.uring && reactor.uring->is_valid()) {
+                drive_uring_writes(reactor, session);
+                return true;
+            }
+#endif
             drive_posix_writes(reactor, session);
             return true;
         }
@@ -5259,9 +5850,7 @@ private:
             reactor.cross_writes.push_back(std::move(cw));
             reactor.pending_cross_writes.fetch_add(1, std::memory_order_acq_rel);
         }
-        if (reactor.multiplexer) {
-            reactor.multiplexer->wake();
-        }
+        reactor.wake();
         return true;
     }
 
@@ -5278,10 +5867,213 @@ private:
         reactor.sessions[client_sock] = session;
         m_active_connections.fetch_add(1, std::memory_order_acq_rel);
 
+#if defined(HTTPLIB23_PLATFORM_LINUX) && HTTPLIB23_HAS_IO_URING && defined(HTTPLIB23_USE_IO_URING)
+        if (reactor.uring && reactor.uring->is_valid()) {
+            const std::uint32_t cid = reactor.next_conn_id++;
+            if (reactor.next_conn_id == 0u) reactor.next_conn_id = 1u;
+            session->uring_conn_id = cid;
+            reactor.uring_conns[cid] = session;
+            submit_uring_recv(reactor, session);
+            return;
+        }
+#endif
+
         if (!reactor.multiplexer->add_socket(client_sock)) {
             remove_session_on_reactor(reactor, client_sock);
         }
     }
+
+#if defined(HTTPLIB23_PLATFORM_LINUX) && HTTPLIB23_HAS_IO_URING && defined(HTTPLIB23_USE_IO_URING)
+    auto maybe_reap_uring_conn(PosixReactor& reactor, const std::shared_ptr<ConnectionSession>& session) noexcept -> void {
+        if (!session) return;
+        if (session->closed.load(std::memory_order_acquire) &&
+            !session->uring_recv_in_flight &&
+            !session->uring_send_in_flight &&
+            !session->uring_poll_sendfile) {
+            clear_posix_write_queue(reactor, session);
+            reactor.uring_conns.erase(session->uring_conn_id);
+        }
+    }
+
+    auto close_uring_session(PosixReactor& reactor, const socket_t sock) noexcept -> void {
+        const auto it = reactor.sessions.find(sock);
+        if (it == reactor.sessions.end()) return;
+        std::shared_ptr<ConnectionSession> session = std::move(it->second);
+        reactor.sessions.erase(it);
+        if (m_active_connections.load(std::memory_order_acquire) > 0) {
+            m_active_connections.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        if (!session) return;
+        if (session->closed.exchange(true, std::memory_order_acq_rel)) return;
+        set_session_writing(reactor, session, false);
+        close_socket(sock);
+        if (!session->uring_send_in_flight && !session->uring_poll_sendfile) {
+            std::lock_guard<std::mutex> wlock(session->write_mutex);
+            clear_posix_write_queue(reactor, session);
+        }
+        maybe_reap_uring_conn(reactor, session);
+    }
+
+    auto submit_uring_recv(PosixReactor& reactor, const std::shared_ptr<ConnectionSession>& session) noexcept -> void {
+        if (!reactor.uring || !session || session->uring_recv_in_flight ||
+            session->closed.load(std::memory_order_acquire) || session->closing_after_write) {
+            return;
+        }
+        bool ok = false;
+        if (reactor.uring->buf_mode() != detail::IoUringProactor::BufMode::None) {
+            ok = reactor.uring->submit_recv_pbuf(session->socket, session->uring_conn_id);
+        } else {
+            if (session->uring_fallback_rx.size() < detail::IoUringProactor::PBUF_SIZE) {
+                session->uring_fallback_rx.resize(detail::IoUringProactor::PBUF_SIZE);
+            }
+            ok = reactor.uring->submit_recv_buf(
+                session->socket, session->uring_conn_id,
+                &session->uring_fallback_rx[0], session->uring_fallback_rx.size()
+            );
+        }
+        if (ok) {
+            session->uring_recv_in_flight = true;
+        }
+    }
+
+    /// <summary>
+    /// Drives async write queue using io_uring IORING_OP_SEND/WRITEV and non-blocking sendfile().
+    /// 使用 io_uring IORING_OP_SEND/WRITEV 與非阻塞 sendfile() 推進非同步寫入佇列。
+    /// </summary>
+    auto drive_uring_writes(PosixReactor& reactor, const std::shared_ptr<ConnectionSession>& session) noexcept -> void {
+        if (!reactor.uring || !session || session->closed.load(std::memory_order_acquire) ||
+            session->uring_send_in_flight || session->uring_poll_sendfile) {
+            return;
+        }
+
+        bool need_close = false;
+        bool write_error = false;
+        {
+            std::lock_guard<std::mutex> lock(session->write_mutex);
+            if (session->closed.load(std::memory_order_acquire)) return;
+
+            while (!session->write_queue.empty()) {
+                WriteChunk& front = session->write_queue.front();
+
+                if (front.is_file) {
+                    if (front.header_offset < front.header.size()) {
+                        const char* ptr = front.header.data() + front.header_offset;
+                        const std::size_t rem = front.header.size() - front.header_offset;
+                        if (reactor.uring->submit_send(session->socket, session->uring_conn_id, ptr, rem)) {
+                            session->uring_send_in_flight = true;
+                            session->write_in_progress = true;
+                            set_session_writing(reactor, session, true);
+                            return;
+                        }
+                        write_error = true;
+                        break;
+                    }
+
+                    if (front.file_fd < 0) {
+                        front.file_fd = ::open(front.file_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+                        if (front.file_fd < 0) {
+                            write_error = true;
+                            break;
+                        }
+                    }
+
+                    bool would_block = false;
+                    while (front.file_remaining > 0) {
+                        static constexpr std::uint64_t MAX_SENDFILE_SLICE = 16ULL * 1024ULL * 1024ULL;
+                        const std::uint64_t slice = (front.file_remaining > MAX_SENDFILE_SLICE) ? MAX_SENDFILE_SLICE : front.file_remaining;
+                        off_t off = static_cast<off_t>(front.file_offset);
+                        const ssize_t sent = ::sendfile(session->socket, front.file_fd, &off, static_cast<std::size_t>(slice));
+                        if (sent > 0) {
+                            front.file_offset += static_cast<std::uint64_t>(sent);
+                            front.file_remaining -= static_cast<std::uint64_t>(sent);
+                            session->touch();
+                        } else if (sent < 0) {
+                            const int err = get_last_socket_error();
+                            if (err == EINTR) continue;
+                            if (err == EAGAIN || err == EWOULDBLOCK) {
+                                would_block = true;
+                                break;
+                            }
+                            write_error = true;
+                            break;
+                        } else {
+                            write_error = true;
+                            break;
+                        }
+                    }
+                    if (write_error) break;
+                    if (would_block) {
+                        if (reactor.uring->submit_poll_sendfile(session->socket, session->uring_conn_id)) {
+                            session->uring_poll_sendfile = true;
+                            session->write_in_progress = true;
+                            set_session_writing(reactor, session, true);
+                            return;
+                        }
+                        write_error = true;
+                        break;
+                    }
+                } else {
+                    std::uint32_t iov_cnt = 0u;
+                    if (front.header_offset < front.header.size()) {
+                        session->uring_iov[iov_cnt].iov_base = const_cast<char*>(front.header.data() + front.header_offset);
+                        session->uring_iov[iov_cnt].iov_len = front.header.size() - front.header_offset;
+                        ++iov_cnt;
+                    }
+                    if (front.body_offset < front.body.size()) {
+                        session->uring_iov[iov_cnt].iov_base = const_cast<char*>(front.body.data() + front.body_offset);
+                        session->uring_iov[iov_cnt].iov_len = front.body.size() - front.body_offset;
+                        ++iov_cnt;
+                    }
+                    if (iov_cnt == 1u) {
+                        if (reactor.uring->submit_send(
+                                session->socket, session->uring_conn_id,
+                                static_cast<const char*>(session->uring_iov[0].iov_base),
+                                session->uring_iov[0].iov_len)) {
+                            session->uring_send_in_flight = true;
+                            session->write_in_progress = true;
+                            set_session_writing(reactor, session, true);
+                            return;
+                        }
+                        write_error = true;
+                        break;
+                    } else if (iov_cnt == 2u) {
+                        if (reactor.uring->submit_writev(session->socket, session->uring_conn_id, session->uring_iov, 2u)) {
+                            session->uring_send_in_flight = true;
+                            session->write_in_progress = true;
+                            set_session_writing(reactor, session, true);
+                            return;
+                        }
+                        write_error = true;
+                        break;
+                    }
+                }
+
+                if (front.is_complete()) {
+                    front.close_file_handle();
+                    const bool close_after = front.close_after;
+                    session->write_queue.pop_front();
+                    if (close_after) {
+                        clear_posix_write_queue(reactor, session);
+                        need_close = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!need_close && !write_error) {
+                session->write_in_progress = false;
+                set_session_writing(reactor, session, false);
+            }
+        }
+
+        if (need_close) {
+            ::shutdown(session->socket, SHUT_WR);
+            close_uring_session(reactor, session->socket);
+        } else if (write_error) {
+            close_uring_session(reactor, session->socket);
+        }
+    }
+#endif
 #endif
 
     auto send_raw_bytes(const std::shared_ptr<ConnectionSession>& session, std::string bytes, const bool close_after = false) noexcept -> bool {
@@ -5940,6 +6732,281 @@ private:
         }
     }
 #else
+#if defined(HTTPLIB23_PLATFORM_LINUX) && HTTPLIB23_HAS_IO_URING && defined(HTTPLIB23_USE_IO_URING)
+    /// <summary>
+    /// True Linux io_uring Proactor loop: multishot accept, provided buffer ring recv,
+    /// async send/writev, sendfile polling, and IORING_ENTER_GETEVENTS kernel wait.
+    /// 原生 Linux io_uring Proactor 事件迴圈：支援 multishot accept、Provided Buffer Ring 接收、
+    /// 非同步 send/writev、sendfile 續傳與 IORING_ENTER_GETEVENTS 核心阻塞等待。
+    /// </summary>
+    auto posix_uring_reactor_loop(PosixReactor& reactor) noexcept -> void {
+        using Proactor = detail::IoUringProactor;
+        using Tag = Proactor::OpTag;
+
+        current_posix_reactor() = &reactor;
+        reactor.last_watchdog_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()
+        ).count();
+
+        if (reactor.listen_fd != invalid_socket) {
+            (void)reactor.uring->submit_accept(reactor.listen_fd);
+        }
+
+        std::vector<Proactor::Completion> cqes;
+        cqes.reserve(128);
+
+        while (m_running.load(std::memory_order_acquire)) {
+            if (!m_accepting.load(std::memory_order_acquire) && reactor.listen_registered) {
+                reactor.uring->cancel_by_user_data(Proactor::pack_user_data(Tag::Accept, 0u));
+                reactor.listen_registered = false;
+            }
+
+            // Drain accepted sockets dispatched from reactor 0 (round-robin fallback).
+            std::vector<typename PosixReactor::PendingAccept> new_accepts;
+            {
+                std::lock_guard<std::mutex> lock(reactor.inbox_mutex);
+                if (!reactor.pending_accepts.empty()) {
+                    new_accepts.swap(reactor.pending_accepts);
+                }
+            }
+            for (auto& pa : new_accepts) {
+                register_client_on_reactor(reactor, pa.sock, std::move(pa.remote_ip));
+            }
+
+            // Drain cross-thread writes (e.g. SSE events from worker ThreadPool).
+            std::vector<typename PosixReactor::CrossWrite> xwrites;
+            {
+                std::lock_guard<std::mutex> lock(reactor.cross_write_mutex);
+                if (!reactor.cross_writes.empty()) {
+                    xwrites.swap(reactor.cross_writes);
+                }
+            }
+            for (auto& cw : xwrites) {
+                reactor.pending_cross_writes.fetch_sub(1, std::memory_order_acq_rel);
+                if (auto s = cw.session.lock()) {
+                    if (!s->closed.load(std::memory_order_acquire)) {
+                        {
+                            std::lock_guard<std::mutex> lock(s->write_mutex);
+                            if (!s->closed.load(std::memory_order_acquire)) {
+                                s->write_queue.push_back(std::move(cw.chunk));
+                                s->write_in_progress = true;
+                                set_session_writing(reactor, s, true);
+                            }
+                        }
+                        drive_uring_writes(reactor, s);
+                    }
+                }
+            }
+
+            // Per-reactor idle connection watchdog.
+            const std::int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()
+            ).count();
+            if (now_ms - reactor.last_watchdog_ms >= 2000) {
+                reactor.last_watchdog_ms = now_ms;
+                const std::int64_t timeout_ms = std::chrono::duration_cast<std::chrono::milliseconds>(CONNECTION_TIMEOUT).count();
+                std::vector<socket_t> timed_out;
+                for (const auto& pair : reactor.sessions) {
+                    if (now_ms - pair.second->get_last_active_ms() > timeout_ms) {
+                        timed_out.push_back(pair.first);
+                    }
+                }
+                for (const socket_t sock : timed_out) {
+                    close_uring_session(reactor, sock);
+                }
+            }
+
+            (void)reactor.uring->arm_wake();
+            if (reactor.listen_registered && m_accepting.load(std::memory_order_acquire)) {
+                (void)reactor.uring->submit_accept(reactor.listen_fd);
+            }
+
+            reactor.uring->submit_and_wait(50, cqes);
+
+            for (const auto& cqe : cqes) {
+                if (cqe.tag == Tag::Wake) {
+                    reactor.uring->mark_wake_disarmed();
+                    (void)reactor.uring->arm_wake();
+                } else if (cqe.tag == Tag::Timeout) {
+                    reactor.uring->mark_timeout_disarmed();
+                } else if (cqe.tag == Tag::ProvideBufs) {
+                    if (cqe.res < 0) {
+                        reactor.uring->disable_provided_buffers();
+                    }
+                } else if (cqe.tag == Tag::Accept) {
+                    const bool has_more = (cqe.flags & IORING_CQE_F_MORE) != 0u;
+                    if (!has_more) {
+                        reactor.uring->mark_accept_disarmed();
+                    }
+                    if (cqe.res == -EINVAL) {
+                        // Older kernel does not support IORING_ACCEPT_MULTISHOT: fallback to single-shot accept.
+                        // 舊核心不支援 multishot accept：自動回退為單次 accept。
+                        reactor.uring->disable_multishot_accept();
+                    } else if (cqe.res >= 0) {
+                        const socket_t client_sock = static_cast<socket_t>(cqe.res);
+                        if (!m_accepting.load(std::memory_order_acquire) || !m_running.load(std::memory_order_acquire)) {
+                            close_socket(client_sock);
+                        } else {
+                            set_nonblocking(client_sock);
+                            int nodelay = 1;
+                            ::setsockopt(client_sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+                            sockaddr_storage peer{};
+                            socklen_t peer_len = static_cast<socklen_t>(sizeof(peer));
+                            std::string remote_ip;
+                            if (::getpeername(client_sock, reinterpret_cast<sockaddr*>(&peer), &peer_len) == 0) {
+                                remote_ip = format_sockaddr_ip(reinterpret_cast<const sockaddr*>(&peer));
+                            }
+
+                            if (m_using_reuseport || m_reactors.size() <= 1) {
+                                register_client_on_reactor(reactor, client_sock, std::move(remote_ip));
+                            } else {
+                                const std::size_t idx = m_rr_next.fetch_add(1, std::memory_order_relaxed) % m_reactors.size();
+                                if (idx == reactor.id) {
+                                    register_client_on_reactor(reactor, client_sock, std::move(remote_ip));
+                                } else {
+                                    PosixReactor& target = *m_reactors[idx];
+                                    {
+                                        std::lock_guard<std::mutex> lock(target.inbox_mutex);
+                                        typename PosixReactor::PendingAccept pa{};
+                                        pa.sock = client_sock;
+                                        pa.remote_ip = std::move(remote_ip);
+                                        target.pending_accepts.push_back(std::move(pa));
+                                    }
+                                    target.wake();
+                                }
+                            }
+                        }
+                    }
+                    if (!has_more && reactor.listen_registered && m_accepting.load(std::memory_order_acquire)) {
+                        (void)reactor.uring->submit_accept(reactor.listen_fd);
+                    }
+                } else if (cqe.tag == Tag::Recv) {
+                    const auto it = reactor.uring_conns.find(cqe.conn_id);
+                    if (it == reactor.uring_conns.end()) {
+                        if ((cqe.flags & IORING_CQE_F_BUFFER) != 0u) {
+                            reactor.uring->recycle_buffer(static_cast<std::uint16_t>(cqe.flags >> IORING_CQE_BUFFER_SHIFT));
+                        }
+                        continue;
+                    }
+                    std::shared_ptr<ConnectionSession> session = it->second;
+                    session->uring_recv_in_flight = false;
+
+                    const bool has_pbuf = (cqe.flags & IORING_CQE_F_BUFFER) != 0u;
+                    const std::uint16_t bid = has_pbuf
+                        ? static_cast<std::uint16_t>(cqe.flags >> IORING_CQE_BUFFER_SHIFT)
+                        : 0u;
+
+                    if (session->closed.load(std::memory_order_acquire)) {
+                        if (has_pbuf) reactor.uring->recycle_buffer(bid);
+                        maybe_reap_uring_conn(reactor, session);
+                        continue;
+                    }
+
+                    if (cqe.res > 0) {
+                        const char* data = has_pbuf
+                            ? reactor.uring->buffer_ptr(bid)
+                            : session->uring_fallback_rx.data();
+                        const bool keep_reading = (data != nullptr) &&
+                            process_read_bytes(session, data, static_cast<std::size_t>(cqe.res));
+                        if (has_pbuf) reactor.uring->recycle_buffer(bid);
+
+                        if (session->closed.load(std::memory_order_acquire)) {
+                            maybe_reap_uring_conn(reactor, session);
+                        } else if (keep_reading && !session->closing_after_write) {
+                            submit_uring_recv(reactor, session);
+                        } else if (session->is_writing.load(std::memory_order_acquire)) {
+                            session->closing_after_write = true;
+                        } else {
+                            close_uring_session(reactor, session->socket);
+                        }
+                    } else if (cqe.res == -ENOBUFS && cqe.aux == 1u) {
+                        if (session->uring_fallback_rx.size() < Proactor::PBUF_SIZE) {
+                            session->uring_fallback_rx.resize(Proactor::PBUF_SIZE);
+                        }
+                        if (reactor.uring->submit_recv_buf(
+                                session->socket, session->uring_conn_id,
+                                &session->uring_fallback_rx[0], session->uring_fallback_rx.size())) {
+                            session->uring_recv_in_flight = true;
+                        } else {
+                            close_uring_session(reactor, session->socket);
+                        }
+                    } else if (cqe.res == -EINTR || cqe.res == -EAGAIN) {
+                        if (has_pbuf) reactor.uring->recycle_buffer(bid);
+                        if (!session->closing_after_write) {
+                            submit_uring_recv(reactor, session);
+                        }
+                    } else {
+                        if (has_pbuf) reactor.uring->recycle_buffer(bid);
+                        if (!session->is_writing.load(std::memory_order_acquire)) {
+                            close_uring_session(reactor, session->socket);
+                        } else {
+                            maybe_reap_uring_conn(reactor, session);
+                        }
+                    }
+                } else if (cqe.tag == Tag::Send) {
+                    const auto it = reactor.uring_conns.find(cqe.conn_id);
+                    if (it == reactor.uring_conns.end()) continue;
+                    std::shared_ptr<ConnectionSession> session = it->second;
+                    session->uring_send_in_flight = false;
+
+                    if (session->closed.load(std::memory_order_acquire)) {
+                        maybe_reap_uring_conn(reactor, session);
+                        continue;
+                    }
+
+                    bool need_close = false;
+                    bool write_error = false;
+                    {
+                        std::lock_guard<std::mutex> lock(session->write_mutex);
+                        if (cqe.res > 0 && !session->write_queue.empty()) {
+                            WriteChunk& front = session->write_queue.front();
+                            advance_posix_chunk(front, static_cast<std::size_t>(cqe.res));
+                            session->touch();
+                            if (front.is_complete()) {
+                                front.close_file_handle();
+                                const bool close_after = front.close_after;
+                                session->write_queue.pop_front();
+                                if (close_after) {
+                                    clear_posix_write_queue(reactor, session);
+                                    need_close = true;
+                                }
+                            }
+                        } else if (cqe.res == -EINTR || cqe.res == -EAGAIN) {
+                            // Will re-submit immediately below.
+                        } else {
+                            clear_posix_write_queue(reactor, session);
+                            write_error = true;
+                        }
+                    }
+
+                    if (need_close) {
+                        ::shutdown(session->socket, SHUT_WR);
+                        close_uring_session(reactor, session->socket);
+                    } else if (write_error) {
+                        close_uring_session(reactor, session->socket);
+                    } else {
+                        drive_uring_writes(reactor, session);
+                    }
+                } else if (cqe.tag == Tag::PollSendfile) {
+                    const auto it = reactor.uring_conns.find(cqe.conn_id);
+                    if (it == reactor.uring_conns.end()) continue;
+                    std::shared_ptr<ConnectionSession> session = it->second;
+                    session->uring_poll_sendfile = false;
+                    if (session->closed.load(std::memory_order_acquire)) {
+                        maybe_reap_uring_conn(reactor, session);
+                    } else if (cqe.res >= 0) {
+                        drive_uring_writes(reactor, session);
+                    } else {
+                        close_uring_session(reactor, session->socket);
+                    }
+                }
+            }
+        }
+
+        current_posix_reactor() = nullptr;
+    }
+#endif
+
     auto posix_reactor_loop(PosixReactor& reactor) noexcept -> void {
         current_posix_reactor() = &reactor;
         reactor.last_watchdog_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -6142,6 +7209,12 @@ private:
 #if !defined(HTTPLIB23_PLATFORM_WINDOWS)
         PosixReactor* cur = current_posix_reactor();
         if (cur != nullptr) {
+#if defined(HTTPLIB23_PLATFORM_LINUX) && HTTPLIB23_HAS_IO_URING && defined(HTTPLIB23_USE_IO_URING)
+            if (cur->uring && cur->uring->is_valid()) {
+                close_uring_session(*cur, sock);
+                return;
+            }
+#endif
             remove_session_on_reactor(*cur, sock);
         }
         return;

@@ -153,6 +153,14 @@ struct ConnectionSession {
     bool skip_iocp_on_success{false};
 #else
     bool write_interest{false};
+#if defined(HTTPLIB23_PLATFORM_LINUX) && HTTPLIB23_HAS_IO_URING && defined(HTTPLIB23_USE_IO_URING)
+    std::uint32_t uring_conn_id{0};
+    bool uring_recv_in_flight{false};
+    bool uring_send_in_flight{false};
+    bool uring_poll_sendfile{false};
+    struct iovec uring_iov[2]{};
+    std::string uring_fallback_rx{};
+#endif
 #endif
 
     /// <summary>
@@ -198,6 +206,17 @@ struct ConnectionSession {
         write_io.owner.reset();
 #else
         write_interest = false;
+#if defined(HTTPLIB23_PLATFORM_LINUX) && HTTPLIB23_HAS_IO_URING && defined(HTTPLIB23_USE_IO_URING)
+        uring_conn_id = 0;
+        uring_recv_in_flight = false;
+        uring_send_in_flight = false;
+        uring_poll_sendfile = false;
+        uring_iov[0].iov_base = nullptr;
+        uring_iov[0].iov_len = 0;
+        uring_iov[1].iov_base = nullptr;
+        uring_iov[1].iov_len = 0;
+        uring_fallback_rx.clear();
+#endif
 #endif
         touch();
     }

@@ -31,6 +31,7 @@ MODULES: list[str] = [
     "router.hpp",
     "middleware.hpp",
     "multiplexer.hpp",
+    "io_uring_proactor.hpp",
     "thread_pool.hpp",
     "websocket.hpp",
     "session.hpp",
