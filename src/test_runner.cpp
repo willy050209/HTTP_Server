@@ -1592,6 +1592,115 @@ void test_multi_reactor() {
     std::println("  -> Multi-Reactor (SO_REUSEPORT) tests passed!");
 }
 
+/// <summary>
+/// Issue #5 test: Accept-Encoding q-value negotiation, Content-Type allowlist,
+/// and optional gzip/zstd compression round-trip verification.
+/// Accept-Encoding q-value 協商、Content-Type 白名單與可選 gzip/zstd 壓縮往返測試。
+/// </summary>
+void test_compression_middleware() {
+    std::println("[TEST] Running Compression Middleware Tests...");
+
+    // 1. Always verify RFC 7231 negotiation & MIME allowlist (even in zero-dep builds)
+    assert(httplib23::detail::negotiate_encoding("gzip, deflate", true, true) == "gzip");
+    assert(httplib23::detail::negotiate_encoding("gzip, zstd", true, true) == "zstd");
+    assert(httplib23::detail::negotiate_encoding("zstd;q=0.5, gzip;q=0.9", true, true) == "gzip");
+    assert(httplib23::detail::negotiate_encoding("zstd;q=0, gzip;q=0.8", true, true) == "gzip");
+    assert(httplib23::detail::negotiate_encoding("gzip;q=0, zstd;q=0", true, true).empty());
+    assert(httplib23::detail::negotiate_encoding("br", true, true).empty());
+    assert(httplib23::detail::negotiate_encoding("*", true, true) == "zstd");
+    assert(httplib23::detail::negotiate_encoding("*", false, true) == "gzip");
+
+    httplib23::CompressionOptions opts;
+    opts.min_size = 64u;
+    assert(httplib23::detail::is_compressible_content_type("application/json; charset=utf-8", opts.content_type_allowlist) == true);
+    assert(httplib23::detail::is_compressible_content_type("text/plain", opts.content_type_allowlist) == true);
+    assert(httplib23::detail::is_compressible_content_type("text/event-stream", opts.content_type_allowlist) == false);
+    assert(httplib23::detail::is_compressible_content_type("image/png", opts.content_type_allowlist) == false);
+    assert(httplib23::detail::is_compressible_content_type("application/gzip", opts.content_type_allowlist) == false);
+
+#if defined(HTTPLIB23_ENABLE_ZLIB) || defined(HTTPLIB23_ENABLE_ZSTD)
+    const std::string big_text = [&]() {
+        std::string s;
+        for (std::int32_t i = 0; i < 200; ++i) s += "httplib23 compression payload line!\n";
+        return s;
+    }();
+    const std::string png_fake(2048u, 'P');
+
+    httplib23::Server server;
+    server.enable_docs(false);
+    server.enable_compression(opts);
+    server.Get("/text").handle([&big_text](const httplib23::Request&, httplib23::Response& res) {
+        res.set_content(big_text, "text/plain; charset=utf-8");
+    });
+    server.Get("/tiny").handle([](const httplib23::Request&, httplib23::Response& res) {
+        res.set_content("small", "text/plain");
+    });
+    server.Get("/img").handle([&png_fake](const httplib23::Request&, httplib23::Response& res) {
+        res.set_content(png_fake, "image/png");
+    });
+    server.Sse("/sse", [](const httplib23::Request&, httplib23::SseWriter& sse) {
+        sse.send_event("hello", "msg", "1");
+    });
+
+    const std::uint16_t port = 18093;
+    assert(server.listen("127.0.0.1", port) == true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    httplib23::Client client("127.0.0.1", port);
+
+#if defined(HTTPLIB23_ENABLE_ZLIB)
+    {
+        httplib23::HeaderMap h;
+        h["Accept-Encoding"] = "gzip";
+        const auto res = client.Get("/text", h);
+        assert(res.has_value() && res->status == 200);
+        const auto ce = res->get_header("Content-Encoding");
+        assert(ce.has_value() && *ce == "gzip");
+        const auto vary = res->get_header("Vary");
+        assert(vary.has_value() && vary->find("Accept-Encoding") != std::string::npos);
+        assert(res->body.size() < big_text.size());
+        const auto decomp = httplib23::detail::decompress_gzip(res->body);
+        assert(decomp.has_value() && *decomp == big_text);
+
+        // Skip below threshold
+        const auto rt = client.Get("/tiny", h);
+        assert(rt.has_value() && !rt->get_header("Content-Encoding").has_value() && rt->body == "small");
+
+        // Skip image/png
+        const auto ri = client.Get("/img", h);
+        assert(ri.has_value() && !ri->get_header("Content-Encoding").has_value() && ri->body == png_fake);
+
+        // Skip SSE streaming
+        const auto rs = client.Get("/sse", h);
+        assert(rs.has_value() && !rs->get_header("Content-Encoding").has_value());
+
+        // Respect q=0
+        httplib23::HeaderMap h0;
+        h0["Accept-Encoding"] = "gzip;q=0";
+        const auto r0 = client.Get("/text", h0);
+        assert(r0.has_value() && !r0->get_header("Content-Encoding").has_value() && r0->body == big_text);
+    }
+#endif
+
+#if defined(HTTPLIB23_ENABLE_ZSTD)
+    {
+        httplib23::HeaderMap h;
+        h["Accept-Encoding"] = "gzip, zstd";
+        const auto res = client.Get("/text", h);
+        assert(res.has_value() && res->status == 200);
+        const auto ce = res->get_header("Content-Encoding");
+        assert(ce.has_value() && *ce == "zstd");
+        assert(res->body.size() < big_text.size());
+        const auto decomp = httplib23::detail::decompress_zstd(res->body);
+        assert(decomp.has_value() && *decomp == big_text);
+    }
+#endif
+
+    server.stop();
+#endif
+
+    std::println("  -> Compression Middleware tests passed!");
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::cout << std::unitbuf;
@@ -1614,6 +1723,7 @@ int main() {
     test_streaming_and_middlewares();
     test_large_payload_sendfile_and_pipelining();
     test_multi_reactor();
+    test_compression_middleware();
 
     std::println("\n[ALL TESTS PASSED SUCCESSFULLY!]\n");
 

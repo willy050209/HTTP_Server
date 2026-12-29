@@ -12,6 +12,7 @@
 #include "io_uring_proactor.hpp"
 #include "thread_pool.hpp"
 #include "middleware.hpp"
+#include "compression.hpp"
 #include "websocket.hpp"
 #include "logger.hpp"
 
@@ -24,6 +25,7 @@ namespace httplib23 {
 class Server {
 public:
     using MiddlewareFunc = std::function<bool(Request&, Response&)>;
+    using ResponseMiddlewareFunc = std::function<void(const Request&, Response&)>;
 
 private:
     NetworkContext m_net_ctx;
@@ -36,6 +38,7 @@ private:
     ServerLimits m_limits{};
     Router m_router;
     std::vector<MiddlewareFunc> m_middlewares;
+    std::vector<ResponseMiddlewareFunc> m_after_middlewares{};
     std::unordered_map<std::string, SseHandler> m_sse_handlers{};
     std::unordered_map<std::string, WebSocketCallbacks> m_ws_handlers{};
     std::unique_ptr<ThreadPool> m_pool;
@@ -213,6 +216,26 @@ public:
             throw std::invalid_argument("Middleware cannot be empty");
         }
         m_middlewares.push_back(std::move(mw));
+    }
+
+    /// <summary>
+    /// Registers a post-handler response middleware executed before HTTP response serialization.
+    /// 註冊回應後置中介層，於路由處理完成後、回應序列化送出前執行（不影響 SSE / WebSocket）。
+    /// </summary>
+    auto UseAfter(ResponseMiddlewareFunc mw) -> Server& {
+        if (!mw) {
+            throw std::invalid_argument("Response middleware cannot be empty");
+        }
+        m_after_middlewares.push_back(std::move(mw));
+        return *this;
+    }
+
+    /// <summary>
+    /// Enables automatic gzip/zstd response compression middleware.
+    /// 啟用自動 gzip/zstd 回應壓縮中介層。
+    /// </summary>
+    auto enable_compression(CompressionOptions opts = CompressionOptions{}) -> Server& {
+        return UseAfter(make_compression_middleware(std::move(opts)));
     }
 
     /// <summary>
@@ -2783,6 +2806,13 @@ private:
             } else {
                 res.status = 404;
                 res.set_content("404 Not Found", "text/plain");
+            }
+        }
+
+        for (const auto& mw : m_after_middlewares) {
+            try {
+                mw(req, res);
+            } catch (...) {
             }
         }
 

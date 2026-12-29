@@ -29,6 +29,7 @@ MODULES: list[str] = [
     "http_message.hpp",
     "openapi.hpp",
     "router.hpp",
+    "compression.hpp",
     "middleware.hpp",
     "multiplexer.hpp",
     "io_uring_proactor.hpp",
