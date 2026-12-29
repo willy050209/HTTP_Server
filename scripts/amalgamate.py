@@ -35,6 +35,7 @@ MODULES: list[str] = [
     "io_uring_proactor.hpp",
     "thread_pool.hpp",
     "websocket.hpp",
+    "tls.hpp",
     "session.hpp",
     "server.hpp",
     "client.hpp",

@@ -14,6 +14,7 @@
 #include "middleware.hpp"
 #include "compression.hpp"
 #include "websocket.hpp"
+#include "tls.hpp"
 #include "logger.hpp"
 
 namespace httplib23 {
@@ -41,6 +42,10 @@ private:
     std::vector<ResponseMiddlewareFunc> m_after_middlewares{};
     std::unordered_map<std::string, SseHandler> m_sse_handlers{};
     std::unordered_map<std::string, WebSocketCallbacks> m_ws_handlers{};
+    TlsServerOptions m_tls_options{};
+#if defined(HTTPLIB23_ENABLE_TLS)
+    std::unique_ptr<detail::TlsServerContext> m_tls_ctx{};
+#endif
     std::unique_ptr<ThreadPool> m_pool;
     std::thread m_accept_thread;
     std::thread m_watchdog_thread;
@@ -176,6 +181,25 @@ public:
         return m_reactor_threads;
     }
 
+    /// <summary>
+    /// Configures server-side TLS options (requires -DHTTPLIB23_ENABLE_TLS=1).
+    /// 設定伺服器端 TLS 選項（需編譯旗標 -DHTTPLIB23_ENABLE_TLS=1）。
+    /// </summary>
+    auto set_tls_options(TlsServerOptions opts) noexcept -> Server& {
+        m_tls_options = std::move(opts);
+        return *this;
+    }
+
+    /// <summary>
+    /// Convenience method enabling TLS with provided options and starting the listener.
+    /// 便捷啟動函式：套用 TLS 設定並啟動監聽。
+    /// </summary>
+    auto listen_tls(const std::string& host, const std::uint16_t port, TlsServerOptions opts) -> bool {
+        opts.enabled = true;
+        set_tls_options(std::move(opts));
+        return listen(host, port);
+    }
+
     FluentRoute Get(std::string path, std::string summary = "") {
         auto& entry = m_router.add_route(Method::GET, std::move(path), std::move(summary));
         return FluentRoute(entry.meta, entry.handler);
@@ -262,6 +286,22 @@ public:
     }
 
     bool listen(const std::string& host, const uint16_t port) {
+        if (m_tls_options.enabled) {
+#if defined(HTTPLIB23_ENABLE_TLS)
+            m_tls_ctx = std::make_unique<detail::TlsServerContext>();
+            if (!m_tls_ctx->init(m_tls_options)) {
+                m_tls_ctx.reset();
+                return false;
+            }
+#else
+            return false;
+#endif
+        } else {
+#if defined(HTTPLIB23_ENABLE_TLS)
+            m_tls_ctx.reset();
+#endif
+        }
+
         if (m_doc_options.enabled) {
             if (!m_doc_options.openapi_path.empty()) {
                 const std::string title = m_doc_options.title;
@@ -667,6 +707,9 @@ public:
         m_listen_socket.store(invalid_socket, std::memory_order_release);
         m_reactors.clear();
         m_active_connections.store(0, std::memory_order_release);
+#if defined(HTTPLIB23_ENABLE_TLS)
+        m_tls_ctx.reset();
+#endif
         return;
 #endif
 
@@ -719,6 +762,9 @@ public:
             m_iocp = INVALID_HANDLE_VALUE;
         }
         m_pool.reset();
+#if defined(HTTPLIB23_ENABLE_TLS)
+        m_tls_ctx.reset();
+#endif
 #endif
     }
 
@@ -1092,6 +1138,15 @@ private:
         auto session = m_session_pool->acquire(client_sock);
         session->reactor_id = reactor.id;
         session->remote_ip = std::move(remote_ip);
+#if defined(HTTPLIB23_ENABLE_TLS)
+        if (m_tls_ctx) {
+            session->tls = m_tls_ctx->create_session();
+            if (!session->tls) {
+                close_socket(client_sock);
+                return;
+            }
+        }
+#endif
         reactor.sessions[client_sock] = session;
         m_active_connections.fetch_add(1, std::memory_order_acq_rel);
 
@@ -1304,7 +1359,7 @@ private:
 #endif
 #endif
 
-    auto send_raw_bytes(const std::shared_ptr<ConnectionSession>& session, std::string bytes, const bool close_after = false) noexcept -> bool {
+    auto send_wire_bytes(const std::shared_ptr<ConnectionSession>& session, std::string bytes, const bool close_after = false) noexcept -> bool {
         if (!session || session->closed.load(std::memory_order_acquire)) return false;
         session->touch();
 #if defined(HTTPLIB23_PLATFORM_WINDOWS)
@@ -1319,6 +1374,43 @@ private:
         chunk.close_after = close_after;
         return enqueue_write_posix(session, std::move(chunk));
 #endif
+    }
+
+    auto send_raw_bytes(const std::shared_ptr<ConnectionSession>& session, std::string bytes, const bool close_after = false) noexcept -> bool {
+        if (!session || session->closed.load(std::memory_order_acquire)) return false;
+#if defined(HTTPLIB23_ENABLE_TLS)
+        if (session->tls) {
+            std::string encrypted;
+            if (!bytes.empty()) {
+                if (!session->tls->encrypt(bytes.data(), bytes.size(), encrypted)) {
+                    return false;
+                }
+            }
+            return send_wire_bytes(session, std::move(encrypted), close_after);
+        }
+#endif
+        return send_wire_bytes(session, std::move(bytes), close_after);
+    }
+
+    auto process_socket_bytes(const std::shared_ptr<ConnectionSession>& session, const char* data, const std::size_t len) noexcept -> bool {
+#if defined(HTTPLIB23_ENABLE_TLS)
+        if (session->tls) {
+            std::string to_wire;
+            std::string plaintext;
+            const bool tls_ok = session->tls->process_incoming(data, len, to_wire, plaintext);
+            if (!to_wire.empty()) {
+                (void)send_wire_bytes(session, std::move(to_wire), false);
+            }
+            if (!tls_ok) {
+                return false;
+            }
+            if (!plaintext.empty()) {
+                return process_read_bytes(session, plaintext.data(), plaintext.size());
+            }
+            return true;
+        }
+#endif
+        return process_read_bytes(session, data, len);
     }
 
     auto process_ws_bytes(const std::shared_ptr<ConnectionSession>& session, const char* data, const std::size_t len) noexcept -> bool {
@@ -1657,6 +1749,15 @@ private:
 
         auto session = m_session_pool->acquire(client_socket);
         session->remote_ip = std::move(remote_ip);
+#if defined(HTTPLIB23_ENABLE_TLS)
+        if (m_tls_ctx) {
+            session->tls = m_tls_ctx->create_session();
+            if (!session->tls) {
+                close_socket(client_socket);
+                return;
+            }
+        }
+#endif
 
         // Skip IOCP queue wake-up when WSARecv/WSASend completes synchronously.
         // 當 WSARecv/WSASend 同步完成時略過 IOCP 佇列喚醒以降低執行緒切換成本。
@@ -1727,7 +1828,7 @@ private:
                 remove_session(session->socket);
                 return;
             }
-            if (!process_read_bytes(session, session->read_io.buffer, static_cast<std::size_t>(bytes_recv))) {
+            if (!process_socket_bytes(session, session->read_io.buffer, static_cast<std::size_t>(bytes_recv))) {
                 return;
             }
         }
@@ -2135,7 +2236,7 @@ private:
                             ? reactor.uring->buffer_ptr(bid)
                             : session->uring_fallback_rx.data();
                         const bool keep_reading = (data != nullptr) &&
-                            process_read_bytes(session, data, static_cast<std::size_t>(cqe.res));
+                            process_socket_bytes(session, data, static_cast<std::size_t>(cqe.res));
                         if (has_pbuf) reactor.uring->recycle_buffer(bid);
 
                         if (session->closed.load(std::memory_order_acquire)) {
@@ -2367,7 +2468,7 @@ private:
                     while (true) {
                         const ssize_t bytes_read = ::recv(fd, buf, sizeof(buf), 0);
                         if (bytes_read > 0) {
-                            if (!process_read_bytes(session, buf, static_cast<std::size_t>(bytes_read))) {
+                            if (!process_socket_bytes(session, buf, static_cast<std::size_t>(bytes_read))) {
                                 if (session->is_writing.load(std::memory_order_acquire)) {
                                     session->closing_after_write = true;
                                 } else {
@@ -2519,7 +2620,7 @@ private:
             }
 
             if (io_data->op_type == IOOperation::READ) {
-                if (process_read_bytes(session, io_data->buffer, static_cast<std::size_t>(bytes_transferred))) {
+                if (process_socket_bytes(session, io_data->buffer, static_cast<std::size_t>(bytes_transferred))) {
                     post_read_loop(session);
                 }
             } else if (io_data->op_type == IOOperation::WRITE) {
@@ -2592,6 +2693,44 @@ private:
     auto send_response_scatter(const std::shared_ptr<ConnectionSession>& session, Response& res, const bool keep_alive_override = true, const bool suppress_body = false) noexcept -> void {
         if (!session) return;
         res.keep_alive = keep_alive_override;
+#if defined(HTTPLIB23_ENABLE_TLS)
+        if (session->tls) {
+            const std::string hdr = res.serialize_headers();
+            std::string encrypted;
+            if (!session->tls->encrypt(hdr.data(), hdr.size(), encrypted)) {
+                remove_session(session->socket);
+                return;
+            }
+            if (!suppress_body) {
+                if (res.file.active) {
+                    std::ifstream ifs(res.file.path, std::ios::binary);
+                    if (ifs) {
+                        ifs.seekg(static_cast<std::streamoff>(res.file.offset));
+                        std::uint64_t rem = res.file.length;
+                        char fbuf[16384]{};
+                        while (rem > 0u) {
+                            const std::size_t want = static_cast<std::size_t>((rem > sizeof(fbuf)) ? sizeof(fbuf) : rem);
+                            ifs.read(fbuf, static_cast<std::streamsize>(want));
+                            const std::streamsize got = ifs.gcount();
+                            if (got <= 0) break;
+                            if (!session->tls->encrypt(fbuf, static_cast<std::size_t>(got), encrypted)) {
+                                remove_session(session->socket);
+                                return;
+                            }
+                            rem -= static_cast<std::uint64_t>(got);
+                        }
+                    }
+                } else if (!res.body.empty()) {
+                    if (!session->tls->encrypt(res.body.data(), res.body.size(), encrypted)) {
+                        remove_session(session->socket);
+                        return;
+                    }
+                }
+            }
+            (void)send_wire_bytes(session, std::move(encrypted), !keep_alive_override);
+            return;
+        }
+#endif
 #if defined(HTTPLIB23_PLATFORM_WINDOWS)
         WriteChunk chunk;
         chunk.header = res.serialize_headers();

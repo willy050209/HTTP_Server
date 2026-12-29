@@ -11,6 +11,7 @@
 #include "compat.hpp"
 #include "utils.hpp"
 #include "websocket.hpp"
+#include "tls.hpp"
 
 namespace httplib23 {
 
@@ -146,6 +147,9 @@ struct ConnectionSession {
     std::atomic<bool> is_writing{false};
     std::size_t reactor_id{0};
     bool closing_after_write{false};
+#if defined(HTTPLIB23_ENABLE_TLS)
+    std::unique_ptr<detail::TlsServerSession> tls{};
+#endif
 
 #if defined(HTTPLIB23_PLATFORM_WINDOWS)
     IoContext read_io{};
@@ -198,6 +202,9 @@ struct ConnectionSession {
         is_writing.store(false, std::memory_order_relaxed);
         reactor_id = 0;
         closing_after_write = false;
+#if defined(HTTPLIB23_ENABLE_TLS)
+        tls.reset();
+#endif
 #if defined(HTTPLIB23_PLATFORM_WINDOWS)
         skip_iocp_on_success = false;
         read_io.socket = sock;

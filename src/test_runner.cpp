@@ -1701,6 +1701,151 @@ void test_compression_middleware() {
     std::println("  -> Compression Middleware tests passed!");
 }
 
+/// <summary>
+/// Issue #2 test: Optional TLS transport (Windows Schannel / POSIX OpenSSL) covering
+/// HTTPS GET/POST, Keep-Alive pool reuse, HTTPS SSE, wss:// WebSocket, and verify_peer rejection.
+/// 可選 TLS 傳輸層測試（Windows Schannel / POSIX OpenSSL）：HTTPS GET/POST、Keep-Alive 連線池重用、
+/// HTTPS SSE 串流、wss:// WebSocket 雙向通訊與憑證驗證拒絕測試。
+/// </summary>
+void test_tls_https_sse_wss() {
+#if defined(HTTPLIB23_ENABLE_TLS)
+    std::println("[TEST] Running TLS (HTTPS / Keep-Alive / SSE / wss://) Tests...");
+
+    httplib23::Server server;
+    server.enable_docs(false);
+    server.Get("/hello").handle([](const httplib23::Request&, httplib23::Response& res) {
+        res.set_content("hello-tls", "text/plain");
+    });
+    server.Post("/echo").handle([](const httplib23::Request& req, httplib23::Response& res) {
+        res.set_content(req.body, "text/plain");
+    });
+    server.Sse("/events", [](const httplib23::Request&, httplib23::SseWriter& sse) {
+        sse.send_event("tls-ev-1", "msg", "1");
+        sse.send_event("tls-ev-2", "msg", "2");
+    });
+    httplib23::WebSocketCallbacks wscb;
+    wscb.on_message = [](httplib23::WebSocketSession& ws, httplib23::string_view msg, bool is_bin) {
+        if (is_bin) ws.send_binary(msg);
+        else ws.send_text(msg);
+    };
+    server.Ws("/ws", wscb);
+
+    httplib23::TlsServerOptions tls_srv;
+    tls_srv.enabled = true;
+    tls_srv.generate_self_signed_for_test = true;
+
+    const std::uint16_t port = 18094;
+    assert(server.listen_tls("127.0.0.1", port, tls_srv) == true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    // 1. Security negative test: verify_peer=true MUST reject untrusted self-signed cert
+    {
+        httplib23::Client strict_client("https://127.0.0.1:" + std::to_string(port));
+        strict_client.set_max_retries(0);
+        const auto bad = strict_client.Get("/hello");
+        assert(!bad.has_value());
+    }
+
+    // 2. HTTPS GET, POST & Keep-Alive connection reuse
+    {
+        httplib23::Client client("https://127.0.0.1:" + std::to_string(port));
+        httplib23::TlsClientOptions co;
+        co.enabled = true;
+        co.verify_peer = false;
+        client.set_tls_options(co);
+
+        for (std::int32_t i = 0; i < 4; ++i) {
+            const auto r = client.Get("/hello");
+            assert(r.has_value() && r->status == 200 && r->body == "hello-tls");
+        }
+        assert(client.reused_connection_count() >= 3u);
+
+        const auto rp = client.Post("/echo", "secure-payload-123", "text/plain");
+        assert(rp.has_value() && rp->status == 200 && rp->body == "secure-payload-123");
+
+        // 3. HTTPS SSE streaming
+        const auto rs = client.Get("/events");
+        assert(rs.has_value() && rs->status == 200);
+        assert(rs->body.find("data: tls-ev-1\n\n") != std::string::npos);
+        assert(rs->body.find("data: tls-ev-2\n\n") != std::string::npos);
+    }
+
+    // 4. wss:// WebSocket echo + binary + ping/pong + close over TLS
+    {
+        const socket_t sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        assert(sock != invalid_socket);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        assert(::connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != socket_error_val);
+
+        httplib23::TlsClientOptions co;
+        co.enabled = true;
+        co.verify_peer = false;
+        httplib23::detail::TlsClientSession tls;
+        assert(tls.handshake(sock, "localhost", co) == true);
+
+        const std::string hs =
+            "GET /ws HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n";
+        assert(tls.send_all(sock, hs) == true);
+
+        std::string hs_buf;
+        char tmp[2048]{};
+        while (hs_buf.find("\r\n\r\n") == std::string::npos) {
+            const ssize_t n = tls.recv_some(sock, tmp, sizeof(tmp));
+            assert(n > 0);
+            hs_buf.append(tmp, static_cast<std::size_t>(n));
+        }
+        assert(hs_buf.find("101 Switching Protocols") != std::string::npos);
+
+        httplib23::WsFrameDecoder dec;
+        const std::size_t sep = hs_buf.find("\r\n\r\n");
+        if (sep + 4u < hs_buf.size()) dec.append(httplib23::string_view(hs_buf).substr(sep + 4u));
+
+        auto read_ws = [&](httplib23::WsFrame& frame) {
+            while (true) {
+                const auto dr = dec.next_frame(frame, 65536u);
+                if (dr == httplib23::WsFrameDecoder::Result::FrameReady) return;
+                assert(dr == httplib23::WsFrameDecoder::Result::NeedMore);
+                const ssize_t n = tls.recv_some(sock, tmp, sizeof(tmp));
+                assert(n > 0);
+                dec.append(httplib23::string_view(tmp, static_cast<std::size_t>(n)));
+            }
+        };
+
+        assert(tls.send_all(sock, encode_masked_ws_frame(httplib23::WsOpcode::Text, "hello wss")) == true);
+        httplib23::WsFrame f;
+        read_ws(f);
+        assert(f.opcode == httplib23::WsOpcode::Text && f.payload == "hello wss");
+
+        const std::string bin("\x01\x02\xFE\xFF", 4);
+        assert(tls.send_all(sock, encode_masked_ws_frame(httplib23::WsOpcode::Binary, bin)) == true);
+        read_ws(f);
+        assert(f.opcode == httplib23::WsOpcode::Binary && f.payload == bin);
+
+        assert(tls.send_all(sock, encode_masked_ws_frame(httplib23::WsOpcode::Ping, "p")) == true);
+        read_ws(f);
+        assert(f.opcode == httplib23::WsOpcode::Pong && f.payload == "p");
+
+        assert(tls.send_all(sock, encode_masked_ws_frame(httplib23::WsOpcode::Close, std::string("\x03\xE8", 2))) == true);
+        read_ws(f);
+        assert(f.opcode == httplib23::WsOpcode::Close);
+
+        tls.close();
+        close_socket(sock);
+    }
+
+    server.stop();
+    std::println("  -> TLS (HTTPS / Keep-Alive / SSE / wss://) tests passed!");
+#endif
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::cout << std::unitbuf;
@@ -1724,6 +1869,7 @@ int main() {
     test_large_payload_sendfile_and_pipelining();
     test_multi_reactor();
     test_compression_middleware();
+    test_tls_https_sse_wss();
 
     std::println("\n[ALL TESTS PASSED SUCCESSFULLY!]\n");
 
