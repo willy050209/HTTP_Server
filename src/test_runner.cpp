@@ -1555,7 +1555,7 @@ void test_multi_reactor() {
     std::atomic<std::int32_t> ok_count{0};
     std::vector<std::thread> workers;
     for (std::int32_t t = 0; t < 16; ++t) {
-        workers.emplace_back([port, &ok_count]() {
+        workers.emplace_back([&ok_count]() {
             httplib23::Client client("127.0.0.1", port);
             for (std::int32_t i = 0; i < 15; ++i) {
                 const auto res = client.Get("/ping");
@@ -1579,7 +1579,7 @@ void test_multi_reactor() {
 
     // Graceful drain with in-flight request across multi-reactor
     std::string slow_resp;
-    std::thread slow_th([port, &slow_resp]() {
+    std::thread slow_th([&slow_resp]() {
         slow_resp = raw_http_exchange(port,
             "GET /slow HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     });
