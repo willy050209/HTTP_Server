@@ -1547,7 +1547,7 @@ void test_multi_reactor() {
         res.set_content("mr-drained", "text/plain");
     });
 
-    const std::uint16_t port = 18092;
+    static constexpr std::uint16_t port = 18092;
     assert(server.listen("127.0.0.1", port) == true);
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
